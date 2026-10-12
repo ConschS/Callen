@@ -47,7 +47,9 @@ fn main() -> Result<()> {
     };
     let config = Config::load(&root.join("config.yaml"))?;
     let mut store = Store::open(root)?;
-    let today = chrono::Local::now().date_naive();
+    let today = chrono::Utc::now()
+        .with_timezone(&config.timezone.parse::<chrono_tz::Tz>()?)
+        .date_naive();
     if args.demo {
         demo::seed(&mut store, today)?;
     }

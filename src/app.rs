@@ -96,6 +96,7 @@ pub struct App {
     overlap_index: usize,
     search: Option<Search>,
     quit_prefix: Option<char>,
+    task_jump_prefix: bool,
     occurrence_cache: RefCell<Option<OccurrenceCache>>,
 }
 
@@ -119,6 +120,7 @@ impl App {
             overlap_index: 0,
             search: None,
             quit_prefix: None,
+            task_jump_prefix: false,
             occurrence_cache: RefCell::new(None),
         }
     }
@@ -201,6 +203,42 @@ impl App {
             .cloned()
     }
 
+    pub fn move_preview(
+        &self,
+        from: NaiveDate,
+        to: NaiveDate,
+    ) -> Result<Option<(usize, Vec<Occurrence>)>> {
+        let Mode::Move {
+            path,
+            from_date,
+            from_start,
+            source_date,
+            date,
+            start,
+            ..
+        } = &self.mode
+        else {
+            return Ok(None);
+        };
+        let (index, record) = self
+            .store
+            .events
+            .iter()
+            .enumerate()
+            .find(|(_, event)| &event.path == path)
+            .ok_or_else(|| anyhow::anyhow!("Event is no longer loaded"))?;
+        let zone = self.config.timezone.parse::<chrono_tz::Tz>()?;
+        let event = if date == from_date && start == from_start {
+            record.facts().clone()
+        } else {
+            recurrence::move_event(record.facts(), *source_date, *date, *start, zone)?
+        };
+        Ok(Some((
+            index,
+            recurrence::occurrences(&event, from, to, zone)?,
+        )))
+    }
+
     pub fn handle(&mut self, key: KeyEvent) -> Result<Effect> {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return Ok(Effect::Quit);
@@ -212,7 +250,8 @@ impl App {
             return Ok(Effect::None);
         }
         if key.code == KeyCode::Esc {
-            if self.quit_prefix.take().is_some() {
+            let task_jump_pending = std::mem::take(&mut self.task_jump_prefix);
+            if self.quit_prefix.take().is_some() || task_jump_pending {
                 return Ok(Effect::None);
             }
             if let Mode::Place { start, .. } = self.mode {
@@ -290,8 +329,14 @@ impl App {
                     };
                     self.time = Time(
                         (i32::from(start.0) + direction * i32::from(self.config.slot_minutes))
-                            .clamp(0, 1440 - record.facts().duration() as i32)
-                            as u16,
+                            .clamp(
+                                0,
+                                if record.facts().rrule.is_some() {
+                                    1439
+                                } else {
+                                    1440 - record.facts().duration() as i32
+                                },
+                            ) as u16,
                     );
                     self.reveal_cursor();
                 }
@@ -361,6 +406,13 @@ impl App {
             Mode::Browse => (),
             Mode::Move { .. } => unreachable!("move keys are handled above"),
         }
+        if std::mem::take(&mut self.task_jump_prefix)
+            && self.screen == Screen::Tasks
+            && key.code == KeyCode::Char('g')
+        {
+            self.task_index = 0;
+            return Ok(Effect::None);
+        }
         if let Some(prefix) = self.quit_prefix.take() {
             match (prefix, key.code) {
                 ('Z', KeyCode::Char('Z')) => {
@@ -398,6 +450,7 @@ impl App {
                     Screen::Tasks => Mode::Form(Form::task(self.date)),
                 };
             }
+            KeyCode::Char('g') if self.screen == Screen::Tasks => self.task_jump_prefix = true,
             KeyCode::Char('g') => self.mode = Mode::Form(Form::go_to_date()),
             KeyCode::Char(':') => self.mode = Mode::Form(Form::command()),
             KeyCode::Char('/') => self.mode = Mode::Form(Form::search()),
@@ -528,6 +581,10 @@ impl App {
 
     pub fn quit_prefix(&self) -> Option<char> {
         self.quit_prefix
+    }
+
+    pub fn task_jump_pending(&self) -> bool {
+        self.task_jump_prefix
     }
 
     fn focus_date(&mut self, date: NaiveDate) -> Result<()> {
@@ -673,18 +730,36 @@ impl App {
         match key.code {
             KeyCode::Char('m') => {
                 if let Some(hovered) = self.hovered_occurrence() {
+                    let from = self
+                        .date
+                        .checked_sub_days(Days::new(2))
+                        .unwrap_or(self.date);
+                    let to = self
+                        .date
+                        .checked_add_days(Days::new(2))
+                        .unwrap_or(self.date);
+                    let primary = self
+                        .occurrences(from, to)?
+                        .into_iter()
+                        .find(|occurrence| {
+                            occurrence.event_index == hovered.event_index
+                                && occurrence.occurrence.source_date
+                                    == hovered.occurrence.source_date
+                        })
+                        .unwrap_or_else(|| hovered.clone());
                     let record = &self.store.events[hovered.event_index];
                     self.mode = Mode::Move {
                         path: record.path.clone(),
-                        from_date: self.date,
+                        from_date: primary.occurrence.date,
                         source_date: hovered.occurrence.source_date,
-                        from_start: hovered.occurrence.start,
-                        date: self.date,
-                        start: hovered.occurrence.start,
+                        from_start: primary.occurrence.start,
+                        date: primary.occurrence.date,
+                        start: primary.occurrence.start,
                         cursor_date: self.date,
                         cursor_time: self.time,
                     };
-                    self.time = hovered.occurrence.start;
+                    self.focus_date(primary.occurrence.date)?;
+                    self.time = primary.occurrence.start;
                     self.reveal_cursor();
                 }
             }
@@ -694,11 +769,23 @@ impl App {
             KeyCode::Char('k') | KeyCode::Up => self.move_date(-1),
             KeyCode::Char('w') => self.move_event(false)?,
             KeyCode::Char('b') => self.move_event(true)?,
+            KeyCode::Char('e') => self.move_to_event_end()?,
+            KeyCode::Char('0' | '$') => {
+                self.time = Time(if key.code == KeyCode::Char('0') {
+                    0
+                } else {
+                    1440 - self.config.slot_minutes
+                });
+                self.overlap_index = 0;
+                self.reveal_cursor();
+            }
             KeyCode::Char('q') => self.quantize_event()?,
             KeyCode::Char(']') | KeyCode::PageDown => self.move_week(1),
             KeyCode::Char('[') | KeyCode::PageUp => self.move_week(-1),
             KeyCode::Char('T') => {
-                self.date = chrono::Local::now().date_naive();
+                self.date = chrono::Utc::now()
+                    .with_timezone(&self.config.timezone.parse::<chrono_tz::Tz>()?)
+                    .date_naive();
                 self.overlap_index = 0;
                 self.reveal_cursor();
             }
@@ -729,6 +816,7 @@ impl App {
 
     fn task_key(&mut self, key: KeyEvent) {
         match key.code {
+            KeyCode::Char('G') => self.task_index = self.store.tasks.len().saturating_sub(1),
             KeyCode::Char('j') | KeyCode::Down => {
                 self.task_index =
                     (self.task_index + 1).min(self.store.tasks.len().saturating_sub(1))
@@ -799,6 +887,40 @@ impl App {
         Ok(())
     }
 
+    fn move_to_event_end(&mut self) -> Result<()> {
+        if let Some(hovered) = self.hovered_occurrence() {
+            let end = self.occurrence_end(hovered)?;
+            let last_cell =
+                (end.occurrence.end.0 - 1) / self.config.slot_minutes * self.config.slot_minutes;
+            if (self.date, self.time) != (end.occurrence.date, Time(last_cell)) {
+                return self.focus_occurrence_at(end, last_cell);
+            }
+        }
+        self.move_event(false)?;
+        if let Some(hovered) = self.hovered_occurrence() {
+            let end = self.occurrence_end(hovered)?;
+            let minute = end.occurrence.end.0 - 1;
+            self.focus_occurrence_at(end, minute)?;
+        }
+        Ok(())
+    }
+
+    fn occurrence_end(&self, target: CalendarOccurrence) -> Result<CalendarOccurrence> {
+        let to = target
+            .occurrence
+            .date
+            .checked_add_days(Days::new(2))
+            .unwrap_or(target.occurrence.date);
+        Ok(self
+            .occurrences(target.occurrence.date, to)?
+            .into_iter()
+            .rfind(|event| {
+                event.event_index == target.event_index
+                    && event.occurrence.source_date == target.occurrence.source_date
+            })
+            .unwrap_or(target))
+    }
+
     fn nearest_record(
         &self,
         index: usize,
@@ -838,9 +960,13 @@ impl App {
     }
 
     fn focus_occurrence(&mut self, target: CalendarOccurrence) -> Result<()> {
+        let minute = target.occurrence.start.0;
+        self.focus_occurrence_at(target, minute)
+    }
+
+    fn focus_occurrence_at(&mut self, target: CalendarOccurrence, minute: u16) -> Result<()> {
         self.focus_date(target.occurrence.date)?;
-        self.time =
-            Time(target.occurrence.start.0 / self.config.slot_minutes * self.config.slot_minutes);
+        self.time = Time(minute / self.config.slot_minutes * self.config.slot_minutes);
         self.reveal_cursor();
         let overlaps: Vec<_> = self
             .occurrences(self.date, self.date)?

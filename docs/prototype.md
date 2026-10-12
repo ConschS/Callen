@@ -78,6 +78,16 @@ amendments to [the product vision](vision.md).
   Escape from the normal view clears the search.
 - `w` / `b` jump to the next / previous event in chronological order, including
   overlaps and other dates, stopping at either end of the event list.
+- `e` jumps to the hovered block's last occupied cell, keeping that event hovered
+  for end stretching. From empty space or its final cell, jump to the next
+  block's end. Recurring blocks use the hovered occurrence, following converted
+  blocks through midnight to their actual end.
+- In the calendar, `0` / `$` jumps to 00:00 / the last time cell before midnight
+  on the same day, panning beyond the configured default time range as needed.
+- In tasks, `gg` / `G` jumps to the first / last task and scrolls to keep it
+  visible. The first `g` waits for a second; Escape cancels, and another key
+  cancels the prefix while performing its normal action. Calendar `g` still
+  opens date entry. These keys remain literal in forms.
 - `:` opens a command line. `:set editor <command>` (or `editor=<command>`)
   changes the session editor; `:w` or `ZZ` writes it to `config.yaml`.
   `:set editor?` shows it.
@@ -123,6 +133,12 @@ amendments to [the product vision](vision.md).
   calendar. Deadlines are currently represented by tasks.
 
 ## Storage contract
+
+New event and task files use their creation title as the filename, preserving readable
+spaces and Unicode while sanitizing path/link delimiters and limiting length.
+Duplicate names receive numbered suffixes, considering saved files, pending
+changes and case differences. Later title edits keep the filename fixed. Existing
+UUID/hand-named events and tasks remain readable. Task links use these stable filenames.
 
 `storage` owns all app-initiated mutations. A change records the path and the
 exact contents before and after. Edits remain in memory until `:w` or `ZZ`;

@@ -208,6 +208,433 @@ fn event_jumps_visit_overlaps_and_other_weeks_in_both_directions() {
     );
 }
 
+#[test]
+fn e_visits_block_ends_across_dates_preserving_exact_times_and_files() {
+    for step in [15, 30, 60] {
+        let (_dir, mut app) = app();
+        app.config.slot_minutes = step;
+        app.fit_width(44);
+        app.store.create_event(event("First", 422, 497)).unwrap();
+        app.store.create_event(event("Tiny", 498, 501)).unwrap();
+        let mut later = event("Midnight", 1439, 1440);
+        later.facts.date = later.facts.date + Days::new(8);
+        app.store.create_event(later).unwrap();
+        app.store.save().unwrap();
+        app.store.clear_history();
+        let revision = app.store.revision();
+        let saved: Vec<_> = app
+            .store
+            .events
+            .iter()
+            .map(|record| (record.path.clone(), fs::read(&record.path).unwrap()))
+            .collect();
+        app.time = Time(360); // Empty space before the first block.
+        for (title, day, end) in [
+            ("First", date(), 497),
+            ("Tiny", date(), 501),
+            ("Midnight", date() + Days::new(8), 1440),
+        ] {
+            character(&mut app, 'e');
+            assert_eq!((app.date, app.time), (day, Time((end - 1) / step * step)));
+            assert_eq!(
+                app.store.events[app.hovered_event().unwrap()].facts().title,
+                title
+            );
+            assert_eq!(app.first_date.weekday(), Weekday::Sun);
+            assert!(app.time.0 >= app.view_start);
+            assert!(app.time.0 < app.view_start + app.visible_slots * step);
+        }
+        character(&mut app, 'e'); // No event after the last block.
+        assert_eq!(
+            (app.date, app.time),
+            (date() + Days::new(8), Time(1440 - step))
+        );
+        assert_eq!(app.store.revision(), revision);
+        for (path, bytes) in saved {
+            assert_eq!(app.store.raw(&path).unwrap().as_bytes(), bytes);
+            assert_eq!(fs::read(path).unwrap(), bytes);
+        }
+    }
+}
+
+#[test]
+fn e_keeps_the_hovered_overlap_selected_and_space_stretches_its_end() {
+    let (_dir, mut app) = app();
+    app.store.create_event(event("Outer", 420, 600)).unwrap();
+    app.store.create_event(event("Inner", 435, 497)).unwrap();
+    app.time = Time(450);
+    character(&mut app, 'n');
+    assert_eq!(
+        app.store.events[app.hovered_event().unwrap()].facts().title,
+        "Inner"
+    );
+    character(&mut app, 'e');
+    assert_eq!(app.time, Time(495));
+    assert_eq!(
+        app.store.events[app.hovered_event().unwrap()].facts().title,
+        "Inner"
+    );
+    character(&mut app, ' ');
+    assert!(matches!(
+        app.mode,
+        Mode::Stretch {
+            boundary: Boundary::End,
+            ..
+        }
+    ));
+    character(&mut app, 'l');
+    assert_eq!(app.store.events[1].facts().end, Time(512));
+    assert_eq!(app.store.events[0].facts().end, Time(600));
+}
+
+#[test]
+fn e_is_safe_without_events_and_remains_literal_in_forms() {
+    let (_dir, mut app) = app();
+    character(&mut app, 'e');
+    assert_eq!((app.date, app.time), (date(), Time(420)));
+    character(&mut app, 't');
+    character(&mut app, 'e');
+    assert_eq!(app.task_index, 0);
+    character(&mut app, 'a');
+    character(&mut app, 'e');
+    let Mode::Form(form) = &app.mode else {
+        panic!("Expected task form")
+    };
+    assert_eq!(form.fields[0].value, "e");
+}
+
+#[test]
+fn day_boundary_jumps_pan_and_reset_overlaps_without_changing_records() {
+    for step in [15, 30, 60] {
+        let (_dir, mut app) = app();
+        app.config.slot_minutes = step;
+        for title in ["All day", "Overlap"] {
+            app.store.create_event(event(title, 0, 1440)).unwrap();
+        }
+        app.store.save().unwrap();
+        let revision = app.store.revision();
+        let original_day = app.date;
+        for (width, height) in [(44, 20), (140, 45)] {
+            app.fit_width(width);
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            for (key, time) in [('$', 1440 - step), ('0', 0)] {
+                character(&mut app, 'n');
+                assert_eq!(app.hovered_event(), Some(1));
+                character(&mut app, key);
+                assert_eq!((app.date, app.time), (original_day, Time(time)));
+                assert_eq!(app.hovered_event(), Some(0));
+                assert!(app.time.0 >= app.view_start);
+                assert!(app.time.0 < app.view_start + app.visible_slots * step);
+                terminal.draw(|frame| ui::draw(frame, &app)).unwrap();
+                character(&mut app, key); // Repeated jumps stay at the boundary.
+                assert_eq!(app.time, Time(time));
+            }
+        }
+        assert_eq!(app.store.revision(), revision);
+        assert_eq!(app.first_date.weekday(), Weekday::Sun);
+    }
+}
+
+#[test]
+fn task_boundary_jumps_scroll_and_cancel_or_reset_the_g_prefix() {
+    let (_dir, mut app) = app();
+    for index in 0..12 {
+        app.store
+            .create_task(Document {
+                facts: Task {
+                    title: format!("Task {index:02}"),
+                    deadline: date() + Days::new(index),
+                    minutes: 60,
+                    extra: Default::default(),
+                },
+                body: String::new(),
+            })
+            .unwrap();
+    }
+    let revision = app.store.revision();
+    character(&mut app, 't');
+    for (width, height) in [(44, 20), (140, 45)] {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        character(&mut app, 'G');
+        assert_eq!(app.task_index, 11);
+        terminal.draw(|frame| ui::draw(frame, &app)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("Task 11") && text.contains("6–12 of 12"));
+        character(&mut app, 'g');
+        assert_eq!(app.task_index, 11);
+        assert!(app.task_jump_pending() && matches!(app.mode, Mode::Browse));
+        character(&mut app, 'g');
+        assert_eq!(app.task_index, 0);
+        assert!(!app.task_jump_pending());
+        terminal.draw(|frame| ui::draw(frame, &app)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("Task 00") && text.contains("1–7 of 12"));
+    }
+    character(&mut app, 'G');
+    character(&mut app, 'g');
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.task_index, 11);
+    assert!(!app.task_jump_pending());
+    character(&mut app, 'g');
+    character(&mut app, 'k');
+    assert_eq!(app.task_index, 10);
+    assert!(!app.task_jump_pending());
+    character(&mut app, 'g');
+    character(&mut app, 'G');
+    assert_eq!(app.task_index, 11);
+    assert!(!app.task_jump_pending());
+    character(&mut app, 'g');
+    character(&mut app, 't');
+    assert_eq!(app.screen, Screen::Calendar);
+    character(&mut app, 'g');
+    assert!(
+        matches!(&app.mode, Mode::Form(form) if matches!(form.kind, callen::form::Kind::GoToDate))
+    );
+    assert_eq!(app.store.revision(), revision);
+}
+
+#[test]
+fn boundary_bindings_handle_empty_tasks_and_remain_literal_in_forms() {
+    let (_dir, mut app) = app();
+    character(&mut app, 't');
+    for key in "Ggg0$".chars() {
+        character(&mut app, key);
+    }
+    assert_eq!(app.task_index, 0);
+    assert_eq!(app.time, Time(420));
+    assert!(matches!(app.mode, Mode::Browse));
+    character(&mut app, 'g');
+    character(&mut app, 'a');
+    for key in "0$ggG".chars() {
+        character(&mut app, key);
+    }
+    assert!(matches!(&app.mode, Mode::Form(form) if form.fields[0].value == "0$ggG"));
+    assert!(!app.task_jump_pending());
+    press(&mut app, KeyCode::Esc);
+    character(&mut app, 't');
+    character(&mut app, 'G');
+    assert!(matches!(app.mode, Mode::Browse));
+    character(&mut app, 'a');
+    character(&mut app, 'a');
+    for key in "0$ggG".chars() {
+        character(&mut app, key);
+    }
+    assert!(matches!(&app.mode, Mode::Form(form) if form.fields[0].value == "0$ggG"));
+}
+
+#[test]
+fn new_event_uses_its_title_and_keeps_its_filename_and_task_link_when_edited() {
+    let (_dir, mut app) = app();
+    add_task(&mut app);
+    let mut document = event("Write proposal", 422, 497);
+    document.facts.task = Some(app.store.tasks[0].link());
+    app.store.create_event(document).unwrap();
+    let path = app.store.events[0].path.clone();
+    assert_eq!(path.file_name().unwrap(), "Write proposal.md");
+    assert!(!path.exists());
+    assert_eq!(app.store.allocated(&app.store.tasks[0]), 75);
+    app.store.save().unwrap();
+    let original = fs::read_to_string(&path).unwrap();
+    let mut changed = app.store.events[0].document.clone();
+    changed.facts.title = "Updated proposal".into();
+    app.store.update_event(&path, changed).unwrap();
+    app.store.save().unwrap();
+    assert_eq!(app.store.events[0].path, path);
+    assert_eq!(
+        app.store.events[0].facts().task,
+        Some(app.store.tasks[0].link())
+    );
+    assert_eq!(app.store.allocated(&app.store.tasks[0]), 75);
+    assert!(!path.with_file_name("Updated proposal.md").exists());
+    app.store.undo().unwrap();
+    assert_eq!(app.store.raw(&path).unwrap(), original);
+    app.store.save().unwrap();
+    let reopened = Store::open(app.store.root.clone()).unwrap();
+    assert_eq!(reopened.events[0].path, path);
+    assert_eq!(reopened.events[0].facts().title, "Write proposal");
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+}
+
+#[test]
+fn title_filenames_reserve_saved_pending_and_deleted_names_and_never_clobber() {
+    let (_dir, mut app) = app();
+    let folder = app.store.root.join("events");
+    let first = folder.join("Meeting.md");
+    fs::write(&first, event("Existing", 420, 480).encode().unwrap()).unwrap();
+    app.store.create_event(event("meeting", 480, 540)).unwrap();
+    app.store.create_event(event("Meeting", 540, 600)).unwrap();
+    assert!(
+        app.store
+            .events
+            .iter()
+            .any(|record| record.path == folder.join("meeting (2).md"))
+    );
+    assert!(
+        app.store
+            .events
+            .iter()
+            .any(|record| record.path == folder.join("Meeting (3).md"))
+    );
+    app.store.delete(&first).unwrap();
+    app.store.create_event(event("Meeting", 600, 660)).unwrap();
+    let fourth = folder.join("Meeting (4).md");
+    assert!(app.store.events.iter().any(|record| record.path == fourth));
+    app.store.undo().unwrap();
+    app.store.undo().unwrap();
+    assert!(app.store.events.iter().any(|record| record.path == first));
+    app.store.save().unwrap();
+    let reopened = Store::open(app.store.root.clone()).unwrap();
+    assert_eq!(reopened.events.len(), 3);
+    app.store.create_event(event("Meeting", 600, 660)).unwrap();
+    assert!(!fourth.exists());
+    let external = event("External", 660, 720).encode().unwrap();
+    fs::write(&fourth, &external).unwrap();
+    assert!(app.store.save().is_err());
+    assert_eq!(fs::read_to_string(&fourth).unwrap(), external);
+    assert_eq!(app.store.events.len(), 4);
+}
+
+#[test]
+fn title_filenames_preserve_unicode_and_sanitize_paths_and_long_titles() {
+    let (_dir, mut app) = app();
+    for (title, name) in [
+        ("  Café 日本語 🗓️  ", "Café 日本語 🗓️.md"),
+        ("Plan/Review", "Plan-Review.md"),
+        ("Plan:Review", "Plan-Review (2).md"),
+        ("...", "Event.md"),
+        ("CON", "_CON.md"),
+        ("LPT1.txt", "_LPT1.txt.md"),
+    ] {
+        app.store.create_event(event(title, 420, 480)).unwrap();
+        let record = app
+            .store
+            .events
+            .iter()
+            .find(|record| record.facts().title == title)
+            .unwrap();
+        assert_eq!(record.path.parent().unwrap(), app.store.root.join("events"));
+        assert_eq!(record.path.file_name().unwrap(), name);
+        assert_eq!(record.document.body, "\nKeep **my notes**.\n\n");
+    }
+    let title = "../Folder\\Note?*\"<>|#[x]^...";
+    app.store.create_event(event(title, 420, 480)).unwrap();
+    let record = app
+        .store
+        .events
+        .iter()
+        .find(|record| record.facts().title == title)
+        .unwrap();
+    let name = record.path.file_name().unwrap().to_str().unwrap();
+    assert_eq!(record.path.parent().unwrap(), app.store.root.join("events"));
+    assert!(!name.contains([
+        '/', '\\', ':', '?', '*', '"', '<', '>', '|', '#', '[', ']', '^'
+    ]));
+    assert!(!name.starts_with('.'));
+    let title = "é".repeat(200);
+    app.store.create_event(event(&title, 480, 540)).unwrap();
+    app.store.create_event(event(&title, 540, 600)).unwrap();
+    let long: Vec<_> = app
+        .store
+        .events
+        .iter()
+        .filter(|record| record.facts().title == title)
+        .collect();
+    assert_eq!(long.len(), 2);
+    assert_ne!(long[0].path, long[1].path);
+    for record in long {
+        assert!(record.path.file_name().unwrap().to_str().unwrap().len() < 255);
+    }
+    app.store.save().unwrap();
+    let reopened = Store::open(app.store.root.clone()).unwrap();
+    assert_eq!(reopened.events.len(), 9);
+}
+
+#[test]
+fn task_title_filenames_keep_duplicate_links_distinct_and_survive_title_edits() {
+    let (_dir, mut app) = app();
+    add_task(&mut app);
+    let first_path = app.store.tasks[0].path.clone();
+    let first_link = app.store.tasks[0].link();
+    assert_eq!(first_path.file_name().unwrap(), "Write proposal.md");
+    assert!(!first_path.exists());
+    app.store
+        .create_task(app.store.tasks[0].document.clone())
+        .unwrap();
+    let second_path = app.store.root.join("tasks/Write proposal (2).md");
+    let second_link = app
+        .store
+        .tasks
+        .iter()
+        .find(|task| task.path == second_path)
+        .unwrap()
+        .link();
+    assert_ne!(first_link, second_link);
+    for (link, start, end) in [(&first_link, 420, 480), (&second_link, 480, 510)] {
+        let mut work = event("Write proposal", start, end);
+        work.facts.task = Some(link.clone());
+        app.store.create_event(work).unwrap();
+    }
+    app.store.save().unwrap();
+    let original = app.store.raw(&first_path).unwrap();
+    let mut renamed = app
+        .store
+        .tasks
+        .iter()
+        .find(|task| task.path == first_path)
+        .unwrap()
+        .document
+        .clone();
+    renamed.facts.title = "Renamed proposal".into();
+    app.store
+        .editor_finished(
+            &first_path,
+            original.clone(),
+            Some(renamed.encode().unwrap()),
+        )
+        .unwrap();
+    app.store.save().unwrap();
+    assert!(first_path.is_file() && second_path.is_file());
+    assert!(!first_path.with_file_name("Renamed proposal.md").exists());
+    let reopened = Store::open(app.store.root.clone()).unwrap();
+    for (path, link, minutes) in [
+        (&first_path, &first_link, 60),
+        (&second_path, &second_link, 30),
+    ] {
+        let task = reopened
+            .tasks
+            .iter()
+            .find(|task| &task.path == path)
+            .unwrap();
+        assert_eq!(&task.link(), link);
+        assert_eq!(reopened.allocated(task), minutes);
+    }
+    assert_eq!(
+        reopened
+            .tasks
+            .iter()
+            .find(|task| task.path == first_path)
+            .unwrap()
+            .facts()
+            .title,
+        "Renamed proposal"
+    );
+    app.store.undo().unwrap();
+    app.store.save().unwrap();
+    assert_eq!(fs::read_to_string(first_path).unwrap(), original);
+}
+
 fn command(app: &mut App, text: &str) {
     character(app, ':');
     for key in text.chars() {

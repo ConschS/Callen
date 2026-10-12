@@ -512,6 +512,60 @@ fn timezone_conversion_splits_midnight_and_delete_uses_source_date() {
 }
 
 #[test]
+fn e_uses_the_hovered_repeat_and_advances_past_skipped_occurrences() {
+    let (_dir, mut app) = app();
+    let mut doc = series("FREQ=WEEKLY;COUNT=4");
+    doc.facts.start = Time(422);
+    doc.facts.end = Time(497);
+    doc.facts.skips = vec![date() + Days::new(14)];
+    app.store.create_event(doc).unwrap();
+    app.date = app.date + Days::new(7);
+    app.time = Time(450);
+    key(&mut app, 'e');
+    assert_eq!((app.date, app.time), (date() + Days::new(7), Time(495)));
+    assert_eq!(
+        app.hovered_occurrence().unwrap().occurrence.source_date,
+        app.date
+    );
+    key(&mut app, 'e');
+    assert_eq!((app.date, app.time), (date() + Days::new(21), Time(495)));
+    assert_eq!(app.store.events[0].facts().date, date());
+    assert_eq!(app.store.events[0].facts().end, Time(497));
+}
+
+#[test]
+fn e_follows_the_whole_converted_block_through_midnight() {
+    let (_dir, mut app) = app();
+    let mut doc = series("FREQ=DAILY;COUNT=2");
+    doc.facts.start = Time(990);
+    doc.facts.end = Time(1080);
+    doc.facts.timezone = Some("America/Vancouver".into());
+    app.store.create_event(doc).unwrap();
+    app.time = Time(1425);
+    key(&mut app, 'e');
+    assert_eq!((app.date, app.time), (date() + Days::new(1), Time(45)));
+    assert_eq!(
+        app.hovered_occurrence().unwrap().occurrence.source_date,
+        date()
+    );
+    key(&mut app, ' ');
+    assert!(matches!(
+        app.mode,
+        Mode::Stretch {
+            boundary: callen::app::Boundary::End,
+            ..
+        }
+    ));
+    press(&mut app, KeyCode::Esc);
+    key(&mut app, 'e');
+    assert_eq!((app.date, app.time), (date() + Days::new(2), Time(45)));
+    assert_eq!(
+        app.hovered_occurrence().unwrap().occurrence.source_date,
+        date() + Days::new(1)
+    );
+}
+
+#[test]
 fn series_editor_reload_undo_and_display_zone_changes_refresh_views_and_allocation() {
     let (_dir, mut app) = app();
     app.store
@@ -561,6 +615,47 @@ fn series_editor_reload_undo_and_display_zone_changes_refresh_views_and_allocati
             .iter()
             .all(|event| event.occurrence.start == Time(0))
     );
+}
+
+#[test]
+fn moving_a_midnight_conversion_moves_the_whole_block_and_previews_the_series() {
+    let (_dir, mut app) = app();
+    let mut doc = series("FREQ=DAILY;COUNT=2");
+    doc.facts.start = Time(990);
+    doc.facts.end = Time(1080);
+    doc.facts.timezone = Some("America/Vancouver".into());
+    app.store.create_event(doc).unwrap();
+    let path = app.store.events[0].path.clone();
+    let original = app.store.raw(&path).unwrap();
+    app.date = date() + Days::new(1);
+    app.time = Time(0); // Hover the continuation of the first block.
+    key(&mut app, 'm');
+    assert_eq!((app.date, app.time), (date(), Time(1410)));
+    key(&mut app, 'l');
+    assert_eq!(app.time, Time(1425));
+    let (_, preview) = app
+        .move_preview(date(), date() + Days::new(3))
+        .unwrap()
+        .unwrap();
+    assert_eq!(preview.len(), 4);
+    assert_eq!((preview[0].start, preview[0].end), (Time(1425), Time(1440)));
+    assert_eq!((preview[1].start, preview[1].end), (Time(0), Time(75)));
+    assert_eq!(app.store.raw(&path).unwrap(), original);
+    press(&mut app, KeyCode::Esc);
+    assert_eq!((app.date, app.time), (date() + Days::new(1), Time(0)));
+    key(&mut app, 'm');
+    key(&mut app, 'j');
+    key(&mut app, 'm');
+    assert_eq!(app.store.events[0].facts().date, date() + Days::new(1));
+    assert_eq!(
+        (
+            app.store.events[0].facts().start,
+            app.store.events[0].facts().end
+        ),
+        (Time(990), Time(1080))
+    );
+    key(&mut app, 'u');
+    assert_eq!(app.store.raw(&path).unwrap(), original);
 }
 
 #[test]

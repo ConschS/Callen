@@ -21,6 +21,7 @@ def main():
             terminal.send(b":w\r")
             terminal.wait_for(lambda: len(list((root / "events").glob("*.md"))) == 1, "series creation")
             event = next((root / "events").glob("*.md"))
+            assert event.name == "Routine.md", "series filename did not use its title"
             original = event.read_bytes()
             assert "rrule: FREQ=WEEKLY;INTERVAL=1;COUNT=3" in original.decode()
             assert "timezone: UTC" in original.decode()

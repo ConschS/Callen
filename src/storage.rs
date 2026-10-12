@@ -2,7 +2,7 @@
 
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -11,7 +11,6 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::{Serialize, de::DeserializeOwned};
 use tempfile::NamedTempFile;
-use uuid::Uuid;
 
 use crate::{
     config::Config,
@@ -130,22 +129,51 @@ impl Store {
     pub fn create_event(&mut self, document: Document<Event>) -> Result<()> {
         document.facts.validate()?;
         self.apply(Change {
-            path: self
-                .root
-                .join("events")
-                .join(format!("{}.md", Uuid::new_v4())),
+            path: self.new_record_path("events", &document.facts.title, "Event")?,
             before: None,
             after: Some(document.encode()?),
         })
     }
 
+    fn new_record_path(&self, directory: &str, title: &str, fallback: &str) -> Result<PathBuf> {
+        let folder = self.root.join(directory);
+        validate_folder(&folder)?;
+        // Reserve saved files, other filesystem entries, and pending changes,
+        // including deletions whose original path must remain available to undo.
+        let mut names = BTreeSet::new();
+        for entry in fs::read_dir(&folder)? {
+            names.insert(entry?.file_name().to_string_lossy().to_lowercase());
+        }
+        for path in self
+            .pending
+            .keys()
+            .filter(|path| path.parent() == Some(&folder))
+        {
+            if let Some(name) = path.file_name() {
+                names.insert(name.to_string_lossy().to_lowercase());
+            }
+        }
+        let stem = record_filename_stem(title, fallback);
+        let mut number = 1u64;
+        loop {
+            let name = if number == 1 {
+                format!("{stem}.md")
+            } else {
+                format!("{stem} ({number}).md")
+            };
+            if !names.contains(&name.to_lowercase()) {
+                return Ok(folder.join(name));
+            }
+            number = number
+                .checked_add(1)
+                .context("Too many records with this title")?;
+        }
+    }
+
     pub fn create_task(&mut self, document: Document<Task>) -> Result<()> {
         document.facts.validate()?;
         self.apply(Change {
-            path: self
-                .root
-                .join("tasks")
-                .join(format!("{}.md", Uuid::new_v4())),
+            path: self.new_record_path("tasks", &document.facts.title, "Task")?,
             before: None,
             after: Some(document.encode()?),
         })
@@ -500,6 +528,43 @@ impl Store {
         });
         Ok((events, tasks))
     }
+}
+
+fn record_filename_stem(title: &str, fallback: &str) -> String {
+    // Keep readable Unicode and spaces, avoiding path separators, control
+    // characters, filesystem restrictions, and Obsidian link delimiters.
+    let cleaned: String = title
+        .chars()
+        .map(|character| {
+            if character.is_control() || "<>:\"/\\|?*#[]^".contains(character) {
+                '-'
+            } else {
+                character
+            }
+        })
+        .collect();
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut stem = String::new();
+    for character in cleaned.trim_matches(['.', ' ']).chars() {
+        // Leave room for the extension and duplicate suffix on common filesystems.
+        if stem.len() + character.len_utf8() > 190 {
+            break;
+        }
+        stem.push(character);
+    }
+    let mut stem = stem.trim_end_matches(['.', ' ']).to_owned();
+    if stem.is_empty() {
+        stem = fallback.into();
+    }
+    let device = stem.split('.').next().unwrap().to_ascii_uppercase();
+    if matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (device.len() == 4
+            && (device.starts_with("COM") || device.starts_with("LPT"))
+            && matches!(device.as_bytes()[3], b'1'..=b'9'))
+    {
+        stem.insert(0, '_');
+    }
+    stem
 }
 
 fn read_folder<T: DeserializeOwned>(

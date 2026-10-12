@@ -93,6 +93,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
                     },
                 );
             }
+            if app.task_jump_pending() {
+                footer(frame, area, "g · g first task · Esc cancel".into());
+            }
         }
         Mode::Help { scroll } => help(frame, area, *scroll),
         Mode::Form(form) => form_view(frame, form, area),
@@ -398,6 +401,7 @@ fn calendar(frame: &mut Frame, app: &App, area: Rect) {
             return;
         }
     };
+    let moving = app.move_preview(first_date, last_date).ok().flatten();
     for day in 0..grid.days {
         let date = first_date + Days::new(u64::from(day));
         let first_cell = grid.cell(day, 0);
@@ -408,13 +412,15 @@ fn calendar(frame: &mut Frame, app: &App, area: Rect) {
             date.format("%a %d").to_string(),
             Style::default(),
         );
-        let mut indices: Vec<_> = occurrences.iter()
+        let mut indices: Vec<_> = occurrences
+            .iter()
             .filter(|e| {
                 e.occurrence.date == date
                     && e.occurrence.start.0 < end
                     && e.occurrence.end.0 > start
-                    && !matches!(&app.mode, Mode::Move { path, from_date, .. }
-                        if path == &app.store.events[e.event_index].path && *from_date == e.occurrence.date)
+                    && !moving
+                        .as_ref()
+                        .is_some_and(|(index, _)| *index == e.event_index)
             })
             .collect();
         // Hovered events paint last so cycling exposes every overlapping title.
@@ -432,28 +438,21 @@ fn calendar(frame: &mut Frame, app: &App, area: Rect) {
             );
             event_title(frame, &event.title, title_area, style);
         }
-        if let Mode::Move {
-            path,
-            date: target_date,
-            start: target_start,
-            ..
-        } = &app.mode
-            && *target_date == date
-            && let Some(record) = app.store.events.iter().find(|event| &event.path == path)
-        {
-            let target_end = target_start.0 + record.facts().duration() as u16;
-            if target_start.0 < end && target_end > start {
+        if let Some((index, preview)) = &moving {
+            for target in preview.iter().filter(|target| {
+                target.date == date && target.start.0 < end && target.end.0 > start
+            }) {
                 let title_area = grid.paint_event(
                     frame,
                     day,
-                    target_start.0..target_end,
+                    target.start.0..target.end.0,
                     start..end,
                     step,
                     CURSOR_COLOR,
                 );
                 event_title(
                     frame,
-                    &record.facts().title,
+                    &app.store.events[*index].facts().title,
                     title_area,
                     Style::default().bg(CURSOR_COLOR),
                 );
@@ -836,8 +835,14 @@ fn help(frame: &mut Frame, area: Rect, scroll: u16) {
         ),
         ("[ ] / PgUp PgDn", "Previous / next week"),
         ("w / b", "Next / previous event"),
+        ("e", "Block end; repeat for next block's end"),
+        ("0 / $ (calendar)", "First / last time cell of the day"),
+        ("gg / G (tasks)", "First / last task"),
         ("T", "Go to today"),
-        ("g", "Enter a date; show its Sunday–Saturday week"),
+        (
+            "g (calendar)",
+            "Enter a date; show its Sunday–Saturday week",
+        ),
         (":", "Commands; :w saves all changes"),
         ("/", "Search titles; Enter jumps to a match"),
         ("n / N", "Next / previous search match"),

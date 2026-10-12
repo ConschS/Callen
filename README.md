@@ -29,6 +29,33 @@ cargo build --release --locked
 ./target/release/callen
 ```
 
+## Choose where your files live
+
+Pass `--data-dir` to use any folder you own, including a folder inside an
+Obsidian vault:
+
+```sh
+./target/release/callen --data-dir "$HOME/Documents/My Vault/Callen"
+```
+
+Callen creates `events/` and `tasks/` inside that folder. Optional settings live
+beside them in `config.yaml`. Use a dedicated folder so other vault notes are
+kept outside Callen's record directories. Quote paths containing spaces.
+
+The flag selects the folder for that launch; it does not move existing records
+or remember the path for future launches. To move an existing calendar, close
+Callen, copy its whole data directory to the new location, and launch with
+`--data-dir` pointing there. Keep `events/` and `tasks/` together so relative task
+links continue to work. A shell alias or launcher can remember the command.
+
+For multiple computers, sync this folder through your vault's existing sync
+setup and pass its local path on each computer. Callen itself does not provide
+sync. Only changes saved with `:w` or `ZZ` reach disk and can sync. Use one active
+Callen session per calendar and let sync finish before switching computers.
+Press `r` to load incoming file changes; automatic file watching is not yet
+implemented. Conflicting pending edits cause reload/save to fail rather than
+overwrite an externally changed record.
+
 ## First walkthrough
 
 1. Use `h/j/k/l` or arrows to move between time cells and days.
@@ -54,9 +81,12 @@ cargo build --release --locked
 | --- | --- |
 | `h j k l` / arrows | Move through cells; `j/k` move through task rows |
 | `w` / `b` | Next / previous event in time order, across dates |
+| `e` | Last occupied cell of the hovered block; repeat or use from empty space for the next block's end |
+| `0` / `$` in calendar | First / last time cell of the day (00:00 / 23:45 on a 15-minute grid), panning as needed |
+| `gg` / `G` in tasks | First / last task; Escape cancels a pending first `g` |
 | `[` / `]`, Page Up / Down | Previous / next week |
 | `T` | Today |
-| `g` | Enter MM-DD (this year) or YYYY-MM-DD; jump to that day |
+| `g` in calendar | Enter MM-DD (this year) or YYYY-MM-DD; jump to that day |
 | `/` | Search titles on the current screen; `Enter` jumps to the first match |
 | `n` / `N` | Next / previous search match, wrapping around |
 | `t` / `Tab` | Switch calendar / tasks |
@@ -228,8 +258,13 @@ nonexistent end times retain the block's nominal duration.
 ## Files
 
 Each event is `events/<filename>.md`; each task is `tasks/<filename>.md`.
-New files receive UUID filenames. Existing hand-named files work too. Only
-regular `.md` files directly inside these folders are loaded.
+New event and task filenames come from their title: `Write proposal.md`, then
+`Write proposal (2).md` if that name is already taken. Spaces and Unicode are
+preserved; unsafe characters become hyphens and very long names are shortened.
+The title inside the file retains its original text. Editing a title later
+does not rename its file, keeping task links stable.
+Existing UUID and hand-named files work too. Only regular `.md` files directly
+inside these folders are loaded.
 
 An event:
 

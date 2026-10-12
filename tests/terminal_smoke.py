@@ -104,13 +104,22 @@ def main():
             terminal.send(b":w\r")
             terminal.wait_for(lambda: len(list((root / "tasks").glob("*.md"))) == 1, "task save")
             task = next((root / "tasks").glob("*.md"))
+            assert task.name == "Terminal task.md", "task filename did not use its title"
             assert "minutes: 90" in task.read_text()
             terminal.wait_for(lambda: len(list((root / "events").glob("*.md"))) == 1, "linked event creation")
             event = next((root / "events").glob("*.md"))
+            assert event.name == "Terminal task.md", "event filename did not use its title"
             original = event.read_bytes()
             assert f"task: ../tasks/{task.name}" in original.decode()
             assert "start: 07:00" in original.decode() or "start: '07:00'" in original.decode()
             assert "end: 08:00" in original.decode() or "end: '08:00'" in original.decode()
+            terminal.send(b"e l ")
+            assert event.read_bytes() == original, "end jump/stretch wrote before :w"
+            terminal.send(b":w\r")
+            terminal.wait_for(lambda: "08:15" in event.read_text(), "e selects the end for stretching")
+            terminal.send(b"u:w\r")
+            terminal.wait_for(lambda: event.read_bytes() == original, "exact end stretch undo")
+            terminal.send(b"b")
             terminal.send(b" h")
             assert event.read_bytes() == original, "stretch wrote before :w"
             terminal.send(b"\x1b")
@@ -170,7 +179,7 @@ def main():
             terminal.close()
         assert all(path.read_bytes() == content for path, content in saved.items())
         assert len(list((root / "events").glob("*.md"))) == 1, "Ctrl-C saved a pending event"
-    print("PTY smoke passed: :w, ZZ, ZQ, QQ, pending edits, carry, stretch, undo, editor, resize, search, persistence, terminal restoration")
+    print("PTY smoke passed: :w, ZZ, ZQ, QQ, pending edits, carry, e block end, stretch, undo, editor, resize, search, persistence, terminal restoration")
 
 
 if __name__ == "__main__":

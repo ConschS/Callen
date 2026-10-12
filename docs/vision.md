@@ -77,6 +77,8 @@ instead be included within the event view; that decision remains open.
 - Movement feels like navigating a spreadsheet, using Vim bindings.
 - `h/j/k/l` navigate cells, including empty cells. `w` / `b` jump to the next
   or previous event in time order, including events on other dates.
+- `e` jumps to the end of the hovered block.
+- `0` / `$` jumps to the first / last time cell of the day.
 - Time cells use 15-minute intervals by default. Events may start or end at any
   minute; the grid must not implicitly quantize their times. Draw partial-slot
   blocks to the terminal's available resolution and show exact times when hovered.
@@ -132,6 +134,7 @@ instead be included within the event view; that decision remains open.
   Long titles stay inside their column; resizing must preserve this proportion.
 - Enter how long a task takes, then block out that amount of time.
 - Use `j` and `k` to move down and up through task rows, hovering over a task.
+- `gg` / `G` jumps to the first / last task.
 - Press uppercase `A` on the hovered task to move to the event view carrying
   that task's data. A visible UI indication shows that a task is being carried.
 - In the event view, press lowercase `a` to create an event that allocates time
@@ -160,6 +163,8 @@ instead be included within the event view; that decision remains open.
 - Include the title, date, start time, and end time.
 - A description follows the facts. It is optional, but expected to be used often.
 - An event can optionally contain a task link that users can edit directly.
+- New event and task filenames come from their creation title so they are readable in a
+  Markdown vault. Handle unsafe characters and duplicate names without overwriting.
 - Include optional recurrence metadata. Exact field names and task-link and
   recurrence syntax remain open.
 
