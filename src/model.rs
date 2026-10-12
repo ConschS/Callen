@@ -1,0 +1,252 @@
+//! Calendar facts independent of terminal input and persistence.
+
+use std::{collections::BTreeMap, fmt};
+
+use anyhow::{Result, bail, ensure};
+use chrono::NaiveDate;
+use serde::{Deserialize, Serialize};
+use serde_yaml_ng::Value;
+
+pub type ExtraFields = BTreeMap<String, Value>;
+
+/// Minutes since midnight. 24:00 is allowed as an end boundary only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Time(pub u16);
+
+impl TryFrom<String> for Time {
+    type Error = anyhow::Error;
+
+    fn try_from(value: String) -> Result<Self> {
+        let input = value.trim().to_ascii_lowercase();
+        if let Some(clock) = input
+            .strip_suffix("am")
+            .or_else(|| input.strip_suffix("pm"))
+        {
+            let (hour, minute) = clock.trim().split_once(':').unwrap_or((clock.trim(), "0"));
+            let hour: u16 = hour
+                .parse()
+                .map_err(|_| anyhow::anyhow!("Use a time such as 7am or 3:30pm"))?;
+            let minute: u16 = minute
+                .parse()
+                .map_err(|_| anyhow::anyhow!("Use a time such as 7am or 3:30pm"))?;
+            ensure!(
+                (1..=12).contains(&hour) && minute < 60,
+                "Use hours 1–12 and minutes 00–59 with am or pm"
+            );
+            let hour = hour % 12 + if input.ends_with("pm") { 12 } else { 0 };
+            return Ok(Self(hour * 60 + minute));
+        }
+        // Keep the on-disk HH:MM format compatible with existing event files.
+        let (hour, minute) = value
+            .trim()
+            .split_once(':')
+            .ok_or_else(|| anyhow::anyhow!("Use a time such as 7am or 3:30pm"))?;
+        ensure!(hour.len() == 2 && minute.len() == 2, "Use HH:MM for times");
+        let hour: u16 = hour.parse()?;
+        let minute: u16 = minute.parse()?;
+        ensure!(
+            hour <= 24 && minute < 60 && (hour < 24 || minute == 0),
+            "Time must be between 00:00 and 24:00"
+        );
+        Ok(Self(hour * 60 + minute))
+    }
+}
+
+impl From<Time> for String {
+    fn from(time: Time) -> Self {
+        format!("{:02}:{:02}", time.0 / 60, time.0 % 60)
+    }
+}
+
+impl fmt::Display for Time {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let hour = self.0 / 60 % 24;
+        let period = if hour < 12 { "am" } else { "pm" };
+        let display_hour = (hour + 11) % 12 + 1;
+        if self.0.is_multiple_of(60) {
+            write!(f, "{display_hour}{period}")
+        } else {
+            write!(f, "{display_hour}:{:02}{period}", self.0 % 60)
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Event {
+    pub title: String,
+    pub date: NaiveDate,
+    pub start: Time,
+    pub end: Time,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    #[serde(default)]
+    pub color: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rrule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skips: Vec<NaiveDate>,
+    #[serde(flatten)]
+    pub extra: ExtraFields,
+}
+
+impl Event {
+    pub fn validate(&self) -> Result<()> {
+        validate_title(&self.title)?;
+        ensure!(
+            self.start < self.end && self.end.0 <= 1440,
+            "Event end must be after its start, within the same day"
+        );
+        // Reject unrecognized aliases rather than silently dropping recurrence facts.
+        for key in [
+            "rrule",
+            "recurrence",
+            "repeat",
+            "skip",
+            "skips",
+            "exdate",
+            "rdate",
+            "exrule",
+            "recurrence_id",
+            "recurrence-id",
+            "overrides",
+        ] {
+            ensure!(
+                !self.extra.contains_key(key),
+                "Use rrule, timezone, and skips for recurrence; unsupported metadata: {key}"
+            );
+        }
+        if self.rrule.is_some() {
+            crate::recurrence::Schedule::new(self)?;
+        } else {
+            ensure!(
+                self.timezone.is_none() && self.skips.is_empty(),
+                "timezone and skips require a recurrence rule"
+            );
+        }
+        if let Some(link) = &self.task {
+            let name = link.strip_prefix("../tasks/").unwrap_or("");
+            ensure!(
+                name.ends_with(".md") && name.len() > 3 && !name.contains(['/', '\\']),
+                "Task links must look like ../tasks/<filename>.md"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn duration(&self) -> u32 {
+        u32::from(self.end.0 - self.start.0)
+    }
+
+    pub fn intersects(&self, date: NaiveDate, time: Time, step: u16) -> bool {
+        self.date == date && self.start.0 < time.0.saturating_add(step) && self.end > time
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Task {
+    pub title: String,
+    pub deadline: NaiveDate,
+    pub minutes: u32,
+    #[serde(flatten)]
+    pub extra: ExtraFields,
+}
+
+impl Task {
+    pub fn validate(&self) -> Result<()> {
+        validate_title(&self.title)?;
+        ensure!(self.minutes > 0, "Task duration must be positive");
+        Ok(())
+    }
+
+    pub fn unblocked(&self, allocated: u32) -> u32 {
+        self.minutes.saturating_sub(allocated)
+    }
+}
+
+fn validate_title(title: &str) -> Result<()> {
+    ensure!(!title.trim().is_empty(), "A title is required");
+    ensure!(
+        !title.chars().any(char::is_control),
+        "Titles must be a single line without control characters"
+    );
+    Ok(())
+}
+
+/// Accept `90`, `90m`, `2h`, or `1h 30m`. Bare numbers mean minutes.
+pub fn parse_duration(input: &str) -> Result<u32> {
+    let compact: String = input.chars().filter(|c| !c.is_whitespace()).collect();
+    if let Ok(minutes) = compact.parse::<u32>() {
+        ensure!(minutes > 0, "Duration must be positive");
+        return Ok(minutes);
+    }
+    let mut number = String::new();
+    let mut total = 0u32;
+    for c in compact.chars() {
+        if c.is_ascii_digit() {
+            number.push(c);
+        } else {
+            let multiplier = match c {
+                'h' => 60,
+                'm' => 1,
+                _ => bail!("Use a duration such as 1h 30m or 90m"),
+            };
+            let value = number
+                .parse::<u32>()
+                .map_err(|_| anyhow::anyhow!("A number must precede h or m"))?;
+            total = value
+                .checked_mul(multiplier)
+                .and_then(|v| total.checked_add(v))
+                .ok_or_else(|| anyhow::anyhow!("Duration is too large"))?;
+            number.clear();
+        }
+    }
+    ensure!(
+        number.is_empty() && total > 0,
+        "Use a positive duration such as 1h 30m"
+    );
+    Ok(total)
+}
+
+pub fn format_duration(minutes: u32) -> String {
+    match (minutes / 60, minutes % 60) {
+        (0, m) => format!("{m}m"),
+        (h, 0) => format!("{h}h"),
+        (h, m) => format!("{h}h {m}m"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations_and_boundaries() {
+        assert_eq!(parse_duration("1h 30m").unwrap(), 90);
+        assert_eq!(parse_duration("45").unwrap(), 45);
+        for invalid in ["", "0m", "-30", "1h30", "1.5h", "999999999999h"] {
+            assert!(parse_duration(invalid).is_err(), "{invalid}");
+        }
+        assert_eq!(Time::try_from("24:00".to_owned()).unwrap(), Time(1440));
+        assert!(Time::try_from("24:01".to_owned()).is_err());
+        assert!(Time::try_from("09:60".to_owned()).is_err());
+        for (input, minutes, display) in [
+            ("7am", 420, "7am"),
+            ("3:30 PM", 930, "3:30pm"),
+            ("12am", 0, "12am"),
+            ("12pm", 720, "12pm"),
+            ("10pm", 1320, "10pm"),
+        ] {
+            let time = Time::try_from(input.to_owned()).unwrap();
+            assert_eq!(time, Time(minutes));
+            assert_eq!(time.to_string(), display);
+        }
+        for invalid in ["0am", "13pm", "7:60am"] {
+            assert!(Time::try_from(invalid.to_owned()).is_err());
+        }
+        assert_eq!(String::from(Time(1440)), "24:00");
+        assert_eq!(Time(1440).to_string(), "12am");
+    }
+}

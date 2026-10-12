@@ -1,0 +1,25 @@
+[package]
+name = "callen"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "A keyboard-first, file-owned terminal calendar"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.29"
+ratatui = "0.30.2"
+rrule = "0.14"
+iana-time-zone = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_yaml_ng = "0.10"
+shlex = "1"
+tempfile = "3"
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+lto = "thin"
+strip = true
