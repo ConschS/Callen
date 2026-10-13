@@ -42,6 +42,7 @@ fn event(title: &str, start: u16, end: u16) -> Document<Event> {
             rrule: None,
             timezone: None,
             skips: Vec::new(),
+            overrides: Default::default(),
             extra: Default::default(),
         },
         body: "\nKeep **my notes**.\n\n".into(),
@@ -53,9 +54,10 @@ fn add_task(app: &mut App) {
         .create_task(Document {
             facts: Task {
                 title: "Write proposal".into(),
-                deadline: date(),
+                deadline: Some(date()),
                 minutes: 120,
                 extra: Default::default(),
+                ..Default::default()
             },
             body: String::new(),
         })
@@ -258,6 +260,77 @@ fn e_visits_block_ends_across_dates_preserving_exact_times_and_files() {
 }
 
 #[test]
+fn b_from_an_event_end_visits_its_start_before_the_previous_event() {
+    for step in [15, 30, 60] {
+        let (_dir, mut app) = app();
+        app.config.slot_minutes = step;
+        app.fit_width(44);
+        app.store.create_event(event("Event 1", 420, 480)).unwrap();
+        app.store.create_event(event("Event 2", 482, 617)).unwrap();
+        app.store.save().unwrap();
+        let revision = app.store.revision();
+        character(&mut app, 'w');
+        character(&mut app, 'e');
+        assert_eq!(
+            app.store.events[app.hovered_event().unwrap()].facts().title,
+            "Event 2"
+        );
+        character(&mut app, 'b');
+        assert_eq!(app.time, Time(482 / step * step));
+        assert_eq!(
+            app.store.events[app.hovered_event().unwrap()].facts().title,
+            "Event 2"
+        );
+        assert!(app.time.0 >= app.view_start);
+        assert!(app.time.0 < app.view_start + app.visible_slots * step);
+        character(&mut app, 'b');
+        assert_eq!(app.time, Time(420));
+        assert_eq!(
+            app.store.events[app.hovered_event().unwrap()].facts().title,
+            "Event 1"
+        );
+        character(&mut app, 'b');
+        assert_eq!(app.time, Time(420));
+        app.time = Time(482); // Exact off-grid start is already in the first cell.
+        character(&mut app, 'b');
+        assert_eq!(app.time, Time(420));
+        app.time = Time(660); // Empty space goes to the previous block's start.
+        character(&mut app, 'b');
+        assert_eq!(app.time, Time(482 / step * step));
+        assert_eq!(app.store.revision(), revision);
+        assert_eq!(app.store.events[1].facts().start, Time(482));
+        assert_eq!(app.store.events[1].facts().end, Time(617));
+    }
+}
+
+#[test]
+fn b_keeps_the_hovered_overlap_selected_for_start_stretching() {
+    let (_dir, mut app) = app();
+    app.store.create_event(event("Outer", 420, 600)).unwrap();
+    app.store.create_event(event("Inner", 435, 497)).unwrap();
+    app.time = Time(450);
+    character(&mut app, 'n');
+    character(&mut app, 'e');
+    character(&mut app, 'b');
+    assert_eq!(app.time, Time(435));
+    assert_eq!(
+        app.store.events[app.hovered_event().unwrap()].facts().title,
+        "Inner"
+    );
+    character(&mut app, ' ');
+    assert!(matches!(
+        app.mode,
+        Mode::Stretch {
+            boundary: Boundary::Start,
+            ..
+        }
+    ));
+    character(&mut app, 'h');
+    assert_eq!(app.store.events[1].facts().start, Time(420));
+    assert_eq!(app.store.events[0].facts().start, Time(420));
+}
+
+#[test]
 fn e_keeps_the_hovered_overlap_selected_and_space_stretches_its_end() {
     let (_dir, mut app) = app();
     app.store.create_event(event("Outer", 420, 600)).unwrap();
@@ -343,9 +416,10 @@ fn task_boundary_jumps_scroll_and_cancel_or_reset_the_g_prefix() {
             .create_task(Document {
                 facts: Task {
                     title: format!("Task {index:02}"),
-                    deadline: date() + Days::new(index),
+                    deadline: Some(date() + Days::new(index)),
                     minutes: 60,
                     extra: Default::default(),
+                    ..Default::default()
                 },
                 body: String::new(),
             })
@@ -1016,7 +1090,10 @@ fn task_names_in_editor_relink_unlink_undo_and_survive_rename_and_restart() {
     let first_link = app.store.tasks[0].link();
     let mut second = app.store.tasks[0].document.clone();
     second.facts.title = "Review: \"draft\" #2".into();
-    second.facts.deadline += chrono::Duration::days(1);
+    second.facts.deadline = second
+        .facts
+        .deadline
+        .map(|date| date + chrono::Duration::days(1));
     app.store.create_task(second).unwrap();
     let second_link = app.store.tasks[1].link();
     app.store.create_event(event("Work", 420, 480)).unwrap();
@@ -1080,7 +1157,10 @@ fn duplicate_and_unknown_task_names_never_silently_change_links() {
     let (_dir, mut app) = app();
     add_task(&mut app);
     let mut duplicate = app.store.tasks[0].document.clone();
-    duplicate.facts.deadline += chrono::Duration::days(1);
+    duplicate.facts.deadline = duplicate
+        .facts
+        .deadline
+        .map(|date| date + chrono::Duration::days(1));
     app.store.create_task(duplicate).unwrap();
     let link = app.store.tasks[1].link();
     let mut work = event("Work", 420, 480);
@@ -1187,7 +1267,10 @@ fn editing_task_links_estimates_and_deadlines_recalculates_allocation_and_order(
     let task_link = app.store.tasks[0].link();
     let mut later_task = app.store.tasks[0].document.clone();
     later_task.facts.title = "Later task".into();
-    later_task.facts.deadline += chrono::Duration::days(2);
+    later_task.facts.deadline = later_task
+        .facts
+        .deadline
+        .map(|date| date + chrono::Duration::days(2));
     app.store.create_task(later_task).unwrap();
     let mut work = event("Work", 420, 480);
     work.facts.date -= chrono::Duration::days(1); // Past allocations also count.
@@ -1203,7 +1286,10 @@ fn editing_task_links_estimates_and_deadlines_recalculates_allocation_and_order(
     let task_before = app.store.raw(&task_path).unwrap();
     let mut changed = app.store.tasks[0].document.clone();
     changed.facts.minutes = 180;
-    changed.facts.deadline += chrono::Duration::days(3);
+    changed.facts.deadline = changed
+        .facts
+        .deadline
+        .map(|date| date + chrono::Duration::days(3));
     app.store
         .editor_finished(&task_path, task_before, Some(changed.encode().unwrap()))
         .unwrap();
@@ -1524,9 +1610,10 @@ fn task_view_keeps_half_width_titles_and_selected_rows_visible() {
             .create_task(Document {
                 facts: Task {
                     title: format!("Task {index:02} {}", "Z".repeat(160)),
-                    deadline: date() + Days::new(index),
+                    deadline: Some(date() + Days::new(index)),
                     minutes: 90,
                     extra: Default::default(),
+                    ..Default::default()
                 },
                 body: String::new(),
             })

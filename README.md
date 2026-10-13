@@ -80,17 +80,21 @@ overwrite an externally changed record.
 | Key | Action |
 | --- | --- |
 | `h j k l` / arrows | Move through cells; `j/k` move through task rows |
-| `w` / `b` | Next / previous event in time order, across dates |
+| `w` | Next block's start in time order, across dates |
+| `b` | Current block's first occupied cell; from there or empty space, previous block's start |
 | `e` | Last occupied cell of the hovered block; repeat or use from empty space for the next block's end |
 | `0` / `$` in calendar | First / last time cell of the day (00:00 / 23:45 on a 15-minute grid), panning as needed |
 | `gg` / `G` in tasks | First / last task; Escape cancels a pending first `g` |
+| `h` / `l` in tasks | Collapse / go to parent; expand / enter first child |
+| `s` in tasks | Add a subtask or subgroup to the hovered group |
+| `x` in tasks | Complete or reopen the selected work task |
 | `[` / `]`, Page Up / Down | Previous / next week |
 | `T` | Today |
 | `g` in calendar | Enter MM-DD (this year) or YYYY-MM-DD; jump to that day |
 | `/` | Search titles on the current screen; `Enter` jumps to the first match |
 | `n` / `N` | Next / previous search match, wrapping around |
 | `t` / `Tab` | Switch calendar / tasks |
-| `a` | Size a new event with `h/l`, then `a` or `Enter` for details; add a task in tasks |
+| `a` | Size a new event with `h/l`, then `a` or `Enter` for details; add a task or group in tasks |
 | `:` | Command prompt; `:set editor nvim` changes your editor |
 | `:w` then Enter | Save all pending changes and keep working |
 | `m` | Preview moving the hovered event with `h/j/k/l`; `m` or Enter applies, Escape cancels |
@@ -100,7 +104,7 @@ overwrite an externally changed record.
 | `d` | Delete hovered event or task; a recurring event skips only the hovered occurrence |
 | `u` | Undo one change during this session |
 | `o` | Open hovered event or task in your editor; recurring edits affect the series |
-| `A` in tasks | Carry task to calendar |
+| `A` in tasks | Carry an unfinished work task to calendar; select a step within groups |
 | `r` | Reload files changed externally |
 | `?` | Help; `j/k` scroll |
 | `Escape` | Leave interaction; in normal view, clear search and cancel carrying |
@@ -125,6 +129,7 @@ end_hour: 22
 slot_minutes: 15
 # timezone: America/Vancouver
 # editor: "nvim"
+show_completed: false
 ```
 
 The default window is **7am–10pm**. The UI uses 12-hour times, and time inputs
@@ -142,8 +147,9 @@ The calendar always shows Sunday through Saturday. Each time slot is two termina
 characters wide, with thin strokes at its boundaries; the seven day rows share
 the available terminal height.
 Width changes adjust the visible time range without widening the cells.
-`w` / `b` jump through events in time order, including overlaps and events on
-other dates. They stop at the first and last event.
+`w` jumps to the next event's start. `b` first goes to the hovered event's first
+occupied cell; from there or empty space, it goes to the previous event's start.
+They include overlaps and other dates, stopping at the first and last event.
 Recurring occurrences participate in the same navigation and overlap cycling.
 `[` / `]` shifts the view by a week. `g` selects the requested date
 within its Sunday–Saturday week; `/` searches event titles across all dates (or task titles
@@ -176,6 +182,29 @@ time, unblocked time, and deadline share the other half. Long names are clipped
 within their column. On narrow terminals, durations use compact forms such as
 `1h30m`, “Unblocked” becomes “Left”, and deadlines use `MM-DD`. The visible rows
 follow the selection as you move through longer lists.
+
+Tasks can contain subtasks through **groups**. Press `a`, enter the project title
+and deadline, then set the form's Type field to `group`. On that group, press `s`
+to create a step with an estimate, or set its Type to `group` for another level.
+Leave a child's deadline blank to inherit its parent's deadline. Groups calculate
+their Time and Unblocked columns from their steps; schedule individual steps
+with `A`. Existing tasks can be placed under a group by editing their `parent`
+with `o`, keeping their calendar links intact.
+
+Children appear indented beneath their group. `h` collapses an open group or
+goes to its parent; `l` expands a group or enters its first visible child.
+`j/k` and `gg/G` navigate visible rows. Roots and siblings sort by effective
+deadline, and searches reveal matches inside collapsed groups. Empty groups
+remain visible with zero totals. Expansion is remembered for the session.
+
+Press `x` to finish a step. Completed steps stay in Markdown and in project
+estimates, contribute zero unblocked time, and are hidden by default. A group
+is complete when all its children are complete; empty groups stay unfinished.
+Use `:set show-completed true` to view finished tasks, then `x` to reopen one.
+Use `:set show-completed false` to hide them again. This setting follows normal
+save and undo behavior. Search includes completed tasks when they are shown.
+Completion preserves every event, including future blocks. `d` deletes a task;
+move or delete a group's children before deleting that group.
 
 The editor is chosen from `config.yaml`, then `$VISUAL`, then `$EDITOR`, then
 `nvim`. Commands may contain quoted arguments, such as `code --wait`; use a
@@ -235,21 +264,37 @@ skips:
 ```
 
 `d` skips only the selected occurrence, recording its date in the source zone.
-The file and other occurrences remain; `u` restores the occurrence. To change
-one occurrence, skip it with `d` and create a separate replacement with `a`.
-There are no edited-occurrence overrides.
+The file and other occurrences remain; `u` restores the occurrence.
 
-**Stretching, moving, quantizing, and editing with `o` affect the whole series.**
-Moving shifts the first date, times, skip dates, and repeat end together;
-weekday rules shift with the new day. Advanced date filters remain in effect,
-so a destination must still fit those filters. Edit the rule through `o` when
-changing such a pattern. Delete the series file outside Callen and reload to
-remove the entire series.
+**`m`, Space, and `q` change only the hovered occurrence. `o` edits the series.**
+Direct edits keep the root `date`, `start`, `end`, `rrule`, and `timezone` intact,
+even when editing the first occurrence. Exceptions live in the same file:
+
+```yaml
+overrides:
+  2026-10-19:
+    date: 2026-10-20
+    start: '09:15'
+    end: '10:15'
+```
+
+The key identifies the original occurrence's date in the source zone; the nested
+fields give its replacement date and times in that same zone. Moving an
+exception again retains its original key. An exception can move outside the
+repeat pattern or end date without moving other occurrences. Deleting it removes
+the exception and adds its original date to `skips`, preventing it from returning.
+Undo restores the exact previous contents. Returning an occurrence to its
+original schedule removes its exception.
+
+Use `o` to change the series' root schedule, rule, title, or notes. Existing
+exceptions keep their specific dates and times; update or remove exceptions
+whose original dates would no longer belong to a changed rule. Delete the series
+file outside Callen and reload to remove the entire series.
 
 Manual RRULEs support daily, weekly, monthly, and yearly frequencies with date
 filters such as `BYDAY`, `BYMONTHDAY`, and `BYSETPOS`. Use `start` and `end` for
 the daily time window; subdaily frequencies and `BYHOUR`/`BYMINUTE`/`BYSECOND`
-are rejected. RRULE values, skip dates, and zones are validated before saving.
+are rejected. RRULE values, exception dates and times, skip dates, and zones are validated before saving.
 Zoned occurrences that cross midnight in the display zone render on both days.
 The series start and end are local clock times; clock transitions can change
 their elapsed duration. Ambiguous local times use the first valid instant;
@@ -296,6 +341,42 @@ minutes: 240
 Notes and acceptance criteria can go here.
 ```
 
+A group in `tasks/Launch Callen.md`:
+
+```markdown
+---
+title: Launch Callen
+kind: group
+deadline: 2026-11-01
+---
+
+Project notes.
+```
+
+A child in `tasks/Write documentation.md`:
+
+```markdown
+---
+title: Write documentation
+parent: ./Launch Callen.md
+minutes: 180
+---
+```
+
+Omitted `kind` means a work task; groups omit `minutes` because their totals are
+calculated. Roots need a deadline. Children can inherit it from their nearest
+ancestor or set their own fixed deadline. `completed: true` marks a finished
+work task. Groups derive completion from their children.
+
+Parent links refer to files in the same `tasks/` folder. The `o` editor copy
+shows a readable name such as `parent: Launch Callen`. It also accepts a project
+path such as `Launch Callen / Documentation`, or an explicit `./<filename>.md`
+link to distinguish duplicate names. Titles and parent relationships can change
+without changing filenames or event links. Clear `parent` and supply a deadline
+to make a child a root task. Self-links, cycles and work tasks used as parents
+are rejected. A missing parent, such as during sync, leaves its children visible
+at the root with `!`; an unresolved inherited deadline displays `?`.
+
 A task can have several event blocks; each event links to at most one task using
 its `task: ../tasks/<filename>.md` field. Links use the filename rather than the
 title, so changing a title keeps the connection. Carrying ends after adding one
@@ -310,16 +391,26 @@ An unchanged title keeps the original link even when tasks have duplicate titles
 to choose between duplicates, use a specific `../tasks/<filename>.md` link.
 Files opened directly outside Callen still use relative file links.
 
-Unblocked time is the estimate minus the durations of all linked events,
+An unfinished work task's unblocked time is its estimate minus the durations of all linked events,
 including past events, with a floor of zero. It measures allocated time, not
 completion. Allocation updates immediately as blocks are added, resized,
 deleted, relinked, or undone; use `:w` or `ZZ` to persist those changes.
 For a finite recurring series, allocation sums every non-skipped occurrence,
-including past ones, using its elapsed duration. A linked series that repeats
-indefinitely fully allocates the task. Skips and replacements change that budget
-immediately, just like deleting and recreating individual event blocks.
+including past ones, using its elapsed duration. An exception contributes its
+edited duration in place of the original occurrence, so it is counted once.
+A linked series that repeats indefinitely fully allocates the task. Skips and
+occurrence edits update that budget immediately.
 Edit `minutes` to change a task's estimate. Deleting a task preserves
 all event files and their links; undo restores the task and its allocation.
+
+A group's estimate sums its descendant work-task estimates, including completed
+steps. Its unblocked time sums each unfinished step's unblocked time separately.
+Overbooking one step cannot use another step's budget. For example, research
+estimated at 2h with 3h booked plus writing estimated at 3h with no blocks gives
+a 5h project estimate and 3h unblocked. Groups cannot receive event blocks
+directly; use a child such as Planning for general project work. To organize an
+existing scheduled task, create a group and set that task's parent. Automatic
+splitting and redistribution of existing blocks is not implemented.
 
 Saving validates all pending records and checks for external conflicts before
 writing any files. Each write uses a temporary file and atomic replacement.
@@ -350,6 +441,7 @@ cargo test --locked
 cargo build --locked
 python tests/terminal_smoke.py
 python tests/terminal_recurrence_smoke.py
+python tests/terminal_subtasks_smoke.py
 ```
 
 The modules separate domain rules (`model`), file operations and undo
@@ -360,6 +452,9 @@ directories and Ratatui's test backend.
 The Unix PTY smoke check drives the compiled executable through task creation,
 allocation, stretching, undo, editor handoff, resizing, search, deletion, restart,
 and clean terminal restoration. It uses Python's standard library.
+The `tasks` module derives hierarchy, inherited deadlines and project totals.
+The subtasks PTY check covers group/child creation, inherited deadlines,
+scheduling, completion, reopening, exact undo, save/discard and restart.
 
 See [the prototype verification](docs/verification.md) for the requirement audit.
 

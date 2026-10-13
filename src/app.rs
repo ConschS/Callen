@@ -1,6 +1,6 @@
 //! Input transitions and application state. Drawing never mutates calendar data.
 
-use std::{cell::RefCell, path::PathBuf};
+use std::{cell::RefCell, collections::BTreeSet, path::PathBuf};
 
 use anyhow::{Result, ensure};
 use chrono::{Datelike, Days, NaiveDate};
@@ -9,7 +9,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::{
     config::Config,
     form::{Form, Submission},
-    model::Time,
+    model::{TaskKind, Time},
     recurrence::{self, Occurrence, Schedule},
     storage::Store,
 };
@@ -72,6 +72,18 @@ pub struct CalendarOccurrence {
     pub occurrence: Occurrence,
 }
 
+pub struct MovePreview {
+    pub event_index: usize,
+    pub source_date: NaiveDate,
+    pub occurrences: Vec<Occurrence>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TaskRow {
+    pub index: usize,
+    pub depth: usize,
+}
+
 struct OccurrenceCache {
     revision: u64,
     timezone: String,
@@ -97,6 +109,8 @@ pub struct App {
     search: Option<Search>,
     quit_prefix: Option<char>,
     task_jump_prefix: bool,
+    collapsed_tasks: BTreeSet<PathBuf>,
+    task_selection: Option<PathBuf>,
     occurrence_cache: RefCell<Option<OccurrenceCache>>,
 }
 
@@ -121,6 +135,8 @@ impl App {
             search: None,
             quit_prefix: None,
             task_jump_prefix: false,
+            collapsed_tasks: BTreeSet::new(),
+            task_selection: None,
             occurrence_cache: RefCell::new(None),
         }
     }
@@ -171,11 +187,13 @@ impl App {
                 a.occurrence.date,
                 a.occurrence.start,
                 &self.store.events[a.event_index].path,
+                a.occurrence.source_date,
             )
                 .cmp(&(
                     b.occurrence.date,
                     b.occurrence.start,
                     &self.store.events[b.event_index].path,
+                    b.occurrence.source_date,
                 ))
         });
         *self.occurrence_cache.borrow_mut() = Some(OccurrenceCache {
@@ -203,11 +221,7 @@ impl App {
             .cloned()
     }
 
-    pub fn move_preview(
-        &self,
-        from: NaiveDate,
-        to: NaiveDate,
-    ) -> Result<Option<(usize, Vec<Occurrence>)>> {
+    pub fn move_preview(&self, from: NaiveDate, to: NaiveDate) -> Result<Option<MovePreview>> {
         let Mode::Move {
             path,
             from_date,
@@ -233,13 +247,33 @@ impl App {
         } else {
             recurrence::move_event(record.facts(), *source_date, *date, *start, zone)?
         };
-        Ok(Some((
-            index,
-            recurrence::occurrences(&event, from, to, zone)?,
-        )))
+        Ok(Some(MovePreview {
+            event_index: index,
+            source_date: *source_date,
+            occurrences: recurrence::occurrences(&event, from, to, zone)?
+                .into_iter()
+                .filter(|occ| occ.source_date == *source_date)
+                .collect(),
+        }))
     }
 
     pub fn handle(&mut self, key: KeyEvent) -> Result<Effect> {
+        self.task_selection = self
+            .selected_task_index()
+            .map(|index| self.store.tasks[index].path.clone());
+        let revision = self.store.revision();
+        let creating_task = matches!(&self.mode, Mode::Form(form) if matches!(form.kind, crate::form::Kind::Task { .. }));
+        let result = self.handle_inner(key);
+        if self.store.revision() != revision && !creating_task && self.screen == Screen::Tasks {
+            self.normalize();
+        }
+        self.task_selection = self
+            .selected_task_index()
+            .map(|index| self.store.tasks[index].path.clone());
+        result
+    }
+
+    fn handle_inner(&mut self, key: KeyEvent) -> Result<Effect> {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return Ok(Effect::Quit);
         }
@@ -308,7 +342,7 @@ impl App {
                     self.mode = Mode::Browse;
                     self.focus_date(date)?;
                     self.time = start;
-                    self.focus_path(&path)?;
+                    self.focus_instance(&path, source_date)?;
                     return Ok(Effect::None);
                 }
                 KeyCode::Char('j') | KeyCode::Down => self.move_date(1),
@@ -334,7 +368,7 @@ impl App {
                                 if record.facts().rrule.is_some() {
                                     1439
                                 } else {
-                                    1440 - record.facts().duration() as i32
+                                    1440 - record.facts().span(source_date).duration() as i32
                                 },
                             ) as u16,
                     );
@@ -389,12 +423,20 @@ impl App {
                 self.reveal_cursor();
                 return Ok(Effect::None);
             }
-            Mode::Stretch { path, boundary, .. } => {
-                let (path, boundary) = (path.clone(), *boundary);
+            Mode::Stretch {
+                path,
+                boundary,
+                source_date,
+            } => {
+                let (path, boundary, source_date) = (path.clone(), *boundary, *source_date);
                 match key.code {
                     KeyCode::Char(' ') | KeyCode::Enter => self.mode = Mode::Browse,
-                    KeyCode::Char('h') | KeyCode::Left => self.stretch(&path, boundary, -1)?,
-                    KeyCode::Char('l') | KeyCode::Right => self.stretch(&path, boundary, 1)?,
+                    KeyCode::Char('h') | KeyCode::Left => {
+                        self.stretch(&path, source_date, boundary, -1)?
+                    }
+                    KeyCode::Char('l') | KeyCode::Right => {
+                        self.stretch(&path, source_date, boundary, 1)?
+                    }
                     KeyCode::Char('u') => {
                         self.store.undo()?;
                         self.follow_boundary(&path, boundary);
@@ -464,6 +506,10 @@ impl App {
                     let path = record.path.clone();
                     if record.facts().rrule.is_some() {
                         let mut document = record.document.clone();
+                        document
+                            .facts
+                            .overrides
+                            .remove(&hovered.occurrence.source_date);
                         document.facts.skips.push(hovered.occurrence.source_date);
                         document.facts.skips.sort_unstable();
                         document.facts.skips.dedup();
@@ -486,7 +532,7 @@ impl App {
             }
             _ => match self.screen {
                 Screen::Calendar => self.calendar_key(key)?,
-                Screen::Tasks => self.task_key(key),
+                Screen::Tasks => self.task_key(key)?,
             },
         }
         Ok(Effect::None)
@@ -516,7 +562,24 @@ impl App {
                 self.store.create_event(document)?;
                 self.carried_task = None;
             }
-            Submission::Task(document) => self.store.create_task(document)?,
+            Submission::Task(document) => {
+                let paths: BTreeSet<_> = self
+                    .store
+                    .tasks
+                    .iter()
+                    .map(|task| task.path.clone())
+                    .collect();
+                self.store.create_task(document)?;
+                let path = self
+                    .store
+                    .tasks
+                    .iter()
+                    .find(|task| !paths.contains(&task.path))
+                    .unwrap()
+                    .path
+                    .clone();
+                self.focus_path(&path)?;
+            }
             Submission::Command(command) => self.run_command(&command)?,
             Submission::GoToDate(date) => {
                 self.focus_date(date)?;
@@ -554,6 +617,7 @@ impl App {
                  ZZ  Save and exit · ZQ / QQ  Exit without saving\n\
                  :set editor <command>  Change your editor (e.g. code --wait)\n\
                  :set editor?  Show the current editor\n\
+                 :set show-completed true/false  Show or hide finished tasks\n\
                  Esc cancels a command; Ctrl-U clears it."
                     .into(),
             );
@@ -564,6 +628,23 @@ impl App {
             .unwrap_or((command, ""));
         ensure!(name == "set", "Unknown command; use :help to list commands");
         let setting = setting.trim();
+        if setting == "show-completed?" {
+            self.message = Some(format!("Show completed: {}", self.config.show_completed));
+            return Ok(());
+        }
+        if let Some(value) = setting
+            .strip_prefix("show-completed ")
+            .or_else(|| setting.strip_prefix("show-completed="))
+        {
+            let show = match value.trim() {
+                "true" => true,
+                "false" => false,
+                _ => anyhow::bail!("Use :set show-completed true or false"),
+            };
+            self.store.set_show_completed(show)?;
+            self.normalize();
+            return Ok(());
+        }
         if matches!(setting, "editor" | "editor?") {
             self.message = Some(format!("Editor: {}", self.config.editor_command()));
             return Ok(());
@@ -573,7 +654,9 @@ impl App {
                 .strip_prefix("editor")
                 .filter(|rest| rest.starts_with(char::is_whitespace))
         });
-        let editor = editor.ok_or_else(|| anyhow::anyhow!("Use :set editor <command>"))?;
+        let editor = editor.ok_or_else(|| {
+            anyhow::anyhow!("Use :set editor <command> or :set show-completed true/false")
+        })?;
         self.store.set_editor(editor.trim())?;
         self.config.editor = self.store.current_config()?.editor;
         Ok(())
@@ -612,13 +695,19 @@ impl App {
                 .filter(|event| event.facts().title.to_lowercase().contains(&query))
                 .map(|event| event.path.clone())
                 .collect(),
-            Screen::Tasks => self
-                .store
-                .tasks
-                .iter()
-                .filter(|task| task.facts().title.to_lowercase().contains(&query))
-                .map(|task| task.path.clone())
-                .collect(),
+            Screen::Tasks => {
+                let summaries = self.store.task_forest().summaries(&self.store);
+                self.store
+                    .tasks
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, task)| {
+                        task.facts().title.to_lowercase().contains(&query)
+                            && (self.config.show_completed || !summaries[*index].completed)
+                    })
+                    .map(|(_, task)| task.path.clone())
+                    .collect()
+            }
         }
     }
 
@@ -664,15 +753,35 @@ impl App {
                 let target = match current {
                     Some(current) => Some(current),
                     None => self
-                        .nearest_record(index, self.date, self.time, false, true)?
-                        .or(self.nearest_record(index, self.date, self.time, true, true)?),
+                        .nearest_record(index, (self.date, self.time), false, true, None)?
+                        .or(self.nearest_record(
+                            index,
+                            (self.date, self.time),
+                            true,
+                            true,
+                            None,
+                        )?),
                 }
                 .ok_or_else(|| anyhow::anyhow!("This series has no remaining occurrences"))?;
                 self.focus_occurrence(target)?;
             }
             Screen::Tasks => {
                 if let Some(index) = self.store.tasks.iter().position(|task| task.path == path) {
-                    self.task_index = index;
+                    let forest = self.store.task_forest();
+                    if forest.summaries(&self.store)[index].completed && !self.config.show_completed
+                    {
+                        self.message = Some("This task is complete. Use :set show-completed true to view or reopen it.".into());
+                        return Ok(());
+                    }
+                    let mut parent = forest.parents[index];
+                    while let Some(index) = parent {
+                        self.collapsed_tasks.remove(&self.store.tasks[index].path);
+                        parent = forest.parents[index];
+                    }
+                    if let Some(row) = self.task_rows().iter().position(|row| row.index == index) {
+                        self.task_index = row;
+                        self.task_selection = Some(path.into());
+                    }
                 }
             }
         }
@@ -682,15 +791,59 @@ impl App {
     pub fn normalize(&mut self) {
         if let Ok(config) = self.store.current_config() {
             self.config.editor = config.editor;
+            self.config.show_completed = config.show_completed;
         }
-        self.task_index = self
-            .task_index
-            .min(self.store.tasks.len().saturating_sub(1));
-        if self
-            .carried_task
-            .as_ref()
-            .is_some_and(|link| !self.store.tasks.iter().any(|t| &t.link() == link))
+        if let Some(path) = self.task_selection.clone()
+            && let Some(index) = self.store.tasks.iter().position(|task| task.path == path)
         {
+            let forest = self.store.task_forest();
+            if self.config.show_completed || !forest.summaries(&self.store)[index].completed {
+                let mut parent = forest.parents[index];
+                while let Some(index) = parent {
+                    self.collapsed_tasks.remove(&self.store.tasks[index].path);
+                    parent = forest.parents[index];
+                }
+            }
+        }
+        let rows = self.task_rows();
+        if let Some(path) = &self.task_selection
+            && let Some(position) = rows
+                .iter()
+                .position(|row| &self.store.tasks[row.index].path == path)
+        {
+            self.task_index = position;
+        } else {
+            self.task_index = self.task_index.min(rows.len().saturating_sub(1));
+            if let Some(index) = self
+                .task_selection
+                .as_ref()
+                .and_then(|path| self.store.tasks.iter().position(|task| &task.path == path))
+            {
+                let forest = self.store.task_forest();
+                let mut child = index;
+                while let Some(parent) = forest.parents[child] {
+                    let siblings = &forest.children[parent];
+                    if let Some(position) = siblings.iter().position(|&index| index == child)
+                        && let Some(row) = siblings[position + 1..]
+                            .iter()
+                            .find_map(|&index| rows.iter().position(|row| row.index == index))
+                    {
+                        self.task_index = row;
+                        break;
+                    }
+                    if let Some(row) = rows.iter().position(|row| row.index == parent) {
+                        self.task_index = row;
+                        break;
+                    }
+                    child = parent;
+                }
+            }
+        }
+        if self.carried_task.as_ref().is_some_and(|link| {
+            !self.store.tasks.iter().any(|t| {
+                &t.link() == link && t.facts().kind == TaskKind::Task && !t.facts().completed
+            })
+        }) {
             self.carried_task = None;
         }
         self.overlap_index = 0;
@@ -704,7 +857,7 @@ impl App {
             Screen::Tasks => self
                 .store
                 .tasks
-                .get(self.task_index)
+                .get(self.selected_task_index()?)
                 .map(|t| t.path.clone()),
         }
     }
@@ -768,7 +921,7 @@ impl App {
             KeyCode::Char('j') | KeyCode::Down => self.move_date(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_date(-1),
             KeyCode::Char('w') => self.move_event(false)?,
-            KeyCode::Char('b') => self.move_event(true)?,
+            KeyCode::Char('b') => self.move_to_event_start()?,
             KeyCode::Char('e') => self.move_to_event_end()?,
             KeyCode::Char('0' | '$') => {
                 self.time = Time(if key.code == KeyCode::Char('0') {
@@ -814,23 +967,112 @@ impl App {
         Ok(())
     }
 
-    fn task_key(&mut self, key: KeyEvent) {
+    pub fn task_rows(&self) -> Vec<TaskRow> {
+        let forest = self.store.task_forest();
+        let summaries = forest.summaries(&self.store);
+        let mut pending: Vec<_> = forest.roots.iter().rev().map(|&index| (index, 0)).collect();
+        let mut rows = Vec::new();
+        while let Some((index, depth)) = pending.pop() {
+            if !self.config.show_completed && summaries[index].completed {
+                continue;
+            }
+            rows.push(TaskRow { index, depth });
+            if !self.collapsed_tasks.contains(&self.store.tasks[index].path) {
+                pending.extend(
+                    forest.children[index]
+                        .iter()
+                        .rev()
+                        .map(|&child| (child, depth + 1)),
+                );
+            }
+        }
+        rows
+    }
+
+    pub fn selected_task_index(&self) -> Option<usize> {
+        self.task_rows().get(self.task_index).map(|row| row.index)
+    }
+
+    pub fn task_collapsed(&self, index: usize) -> bool {
+        self.collapsed_tasks.contains(&self.store.tasks[index].path)
+    }
+
+    fn task_key(&mut self, key: KeyEvent) -> Result<()> {
+        let rows = self.task_rows();
+        let selected = rows.get(self.task_index).map(|row| row.index);
         match key.code {
-            KeyCode::Char('G') => self.task_index = self.store.tasks.len().saturating_sub(1),
+            KeyCode::Char('G') => self.task_index = rows.len().saturating_sub(1),
             KeyCode::Char('j') | KeyCode::Down => {
-                self.task_index =
-                    (self.task_index + 1).min(self.store.tasks.len().saturating_sub(1))
+                self.task_index = (self.task_index + 1).min(rows.len().saturating_sub(1))
             }
             KeyCode::Char('k') | KeyCode::Up => self.task_index = self.task_index.saturating_sub(1),
             KeyCode::Char('A') => {
-                if let Some(task) = self.store.tasks.get(self.task_index) {
+                if let Some(index) = selected {
+                    let task = &self.store.tasks[index];
+                    if task.facts().kind == TaskKind::Group {
+                        self.collapsed_tasks.remove(&task.path);
+                        self.message = Some("Select a subtask to block time for it.".into());
+                        return Ok(());
+                    }
+                    ensure!(
+                        !task.facts().completed,
+                        "Reopen this task with x before scheduling more work"
+                    );
                     self.carried_task = Some(task.link());
                     self.search = None;
                     self.screen = Screen::Calendar;
                 }
             }
+            KeyCode::Char('s') => {
+                if let Some(index) = selected {
+                    let task = &self.store.tasks[index];
+                    ensure!(
+                        task.facts().kind == TaskKind::Group,
+                        "Add subtasks to a group. Create a group with a, then set Type to group."
+                    );
+                    self.mode = Mode::Form(Form::subtask(self.date, Some(task.parent_link())));
+                }
+            }
+            KeyCode::Char('x') => {
+                if let Some(index) = selected {
+                    let task = &self.store.tasks[index];
+                    ensure!(
+                        task.facts().kind == TaskKind::Task,
+                        "Group completion follows its subtasks; mark individual steps with x"
+                    );
+                    let path = task.path.clone();
+                    let mut document = task.document.clone();
+                    document.facts.completed = !document.facts.completed;
+                    self.store.update_task(&path, document)?;
+                }
+            }
+            KeyCode::Char('l') | KeyCode::Right => {
+                if let Some(index) = selected {
+                    let forest = self.store.task_forest();
+                    if self.store.tasks[index].facts().kind == TaskKind::Group
+                        && !self.collapsed_tasks.remove(&self.store.tasks[index].path)
+                        && self.task_index + 1 < rows.len()
+                        && forest.parents[rows[self.task_index + 1].index] == Some(index)
+                    {
+                        self.task_index += 1;
+                    }
+                }
+            }
+            KeyCode::Char('h') | KeyCode::Left => {
+                if let Some(index) = selected {
+                    let task = &self.store.tasks[index];
+                    if task.facts().kind == TaskKind::Group && !self.task_collapsed(index) {
+                        self.collapsed_tasks.insert(task.path.clone());
+                    } else if let Some(parent) = self.store.task_forest().parents[index]
+                        && let Some(row) = rows.iter().position(|row| row.index == parent)
+                    {
+                        self.task_index = row;
+                    }
+                }
+            }
             _ => (),
         }
+        Ok(())
     }
 
     fn move_time(&mut self, direction: i32) {
@@ -841,23 +1083,36 @@ impl App {
     }
 
     fn move_event(&mut self, reverse: bool) -> Result<()> {
-        let hovered = self.hovered_occurrence();
+        let hovered = self
+            .hovered_occurrence()
+            .map(|occ| self.occurrence_start(occ))
+            .transpose()?;
         let (date, time) = hovered.as_ref().map_or((self.date, self.time), |event| {
             (event.occurrence.date, event.occurrence.start)
         });
         let mut candidates = Vec::new();
         for index in 0..self.store.events.len() {
+            let anchor = hovered
+                .as_ref()
+                .filter(|occ| occ.event_index == index)
+                .map(|occ| occ.occurrence.source_date);
             let mut candidate =
-                self.nearest_record(index, date, time, reverse, hovered.is_some())?;
+                self.nearest_record(index, (date, time), reverse, hovered.is_some(), anchor)?;
             if let (Some(current), Some(next)) = (&hovered, &candidate) {
-                let current_key = (date, time, &self.store.events[current.event_index].path);
+                let current_key = (
+                    date,
+                    time,
+                    &self.store.events[current.event_index].path,
+                    current.occurrence.source_date,
+                );
                 let next_key = (
                     next.occurrence.date,
                     next.occurrence.start,
                     &self.store.events[index].path,
+                    next.occurrence.source_date,
                 );
                 if (reverse && next_key >= current_key) || (!reverse && next_key <= current_key) {
-                    candidate = self.nearest_record(index, date, time, reverse, false)?;
+                    candidate = self.nearest_record(index, (date, time), reverse, false, anchor)?;
                 }
             }
             if let Some(candidate) = candidate {
@@ -869,11 +1124,13 @@ impl App {
                 a.occurrence.date,
                 a.occurrence.start,
                 &self.store.events[a.event_index].path,
+                a.occurrence.source_date,
             )
                 .cmp(&(
                     b.occurrence.date,
                     b.occurrence.start,
                     &self.store.events[b.event_index].path,
+                    b.occurrence.source_date,
                 ))
         });
         let target = if reverse {
@@ -885,6 +1142,35 @@ impl App {
             self.focus_occurrence(target)?;
         }
         Ok(())
+    }
+
+    fn move_to_event_start(&mut self) -> Result<()> {
+        if let Some(hovered) = self.hovered_occurrence() {
+            let start = self.occurrence_start(hovered)?;
+            let step = self.config.slot_minutes;
+            if (self.date, self.time.0 / step)
+                != (start.occurrence.date, start.occurrence.start.0 / step)
+            {
+                return self.focus_occurrence(start);
+            }
+        }
+        self.move_event(true)
+    }
+
+    fn occurrence_start(&self, target: CalendarOccurrence) -> Result<CalendarOccurrence> {
+        let from = target
+            .occurrence
+            .date
+            .checked_sub_days(Days::new(2))
+            .unwrap_or(target.occurrence.date);
+        Ok(self
+            .occurrences(from, target.occurrence.date)?
+            .into_iter()
+            .find(|event| {
+                event.event_index == target.event_index
+                    && event.occurrence.source_date == target.occurrence.source_date
+            })
+            .unwrap_or(target))
     }
 
     fn move_to_event_end(&mut self) -> Result<()> {
@@ -924,17 +1210,17 @@ impl App {
     fn nearest_record(
         &self,
         index: usize,
-        date: NaiveDate,
-        time: Time,
+        position: (NaiveDate, Time),
         reverse: bool,
         inclusive: bool,
+        source_date: Option<NaiveDate>,
     ) -> Result<Option<CalendarOccurrence>> {
         let event = self.store.events[index].facts();
+        let (date, time) = position;
         let occurrence = if event.rrule.is_some() {
             Schedule::new(event)?.nearest(
                 event,
-                date,
-                time,
+                (date, time, source_date),
                 self.config.timezone.parse::<chrono_tz::Tz>()?,
                 reverse,
                 inclusive,
@@ -1023,33 +1309,55 @@ impl App {
         }
     }
 
+    fn focus_instance(&mut self, path: &std::path::Path, source_date: NaiveDate) -> Result<()> {
+        let from = self
+            .date
+            .checked_sub_days(Days::new(2))
+            .unwrap_or(self.date);
+        let to = self
+            .date
+            .checked_add_days(Days::new(2))
+            .unwrap_or(self.date);
+        if let Some(target) = self.occurrences(from, to)?.into_iter().find(|occ| {
+            self.store.events[occ.event_index].path == path
+                && occ.occurrence.source_date == source_date
+        }) {
+            self.focus_occurrence(target)?;
+        }
+        Ok(())
+    }
+
     fn quantize_event(&mut self) -> Result<()> {
-        let Some(index) = self.hovered_event() else {
+        let Some(hovered) = self.hovered_occurrence() else {
             return Ok(());
         };
-        let record = &self.store.events[index];
+        let record = &self.store.events[hovered.event_index];
         let path = record.path.clone();
         let mut document = record.document.clone();
+        let source_date = hovered.occurrence.source_date;
+        let mut span = document.facts.span(source_date);
         let step = self.config.slot_minutes;
         // Nearest grid boundary, with ties going later. Keep short events
         // at least one slot long, including those at the end of the day.
-        let start = ((document.facts.start.0 + step / 2) / step * step).min(1440 - step);
-        let end = ((document.facts.end.0 + step / 2) / step * step)
+        let start = ((span.start.0 + step / 2) / step * step).min(1440 - step);
+        let end = ((span.end.0 + step / 2) / step * step)
             .max(start + step)
             .min(1440);
-        if (document.facts.start, document.facts.end) == (Time(start), Time(end)) {
+        if (span.start, span.end) == (Time(start), Time(end)) {
             return Ok(());
         }
-        document.facts.start = Time(start);
-        document.facts.end = Time(end);
+        span.start = Time(start);
+        span.end = Time(end);
+        document.facts.set_span(source_date, span)?;
         self.store.update_event(&path, document)?;
-        self.focus_path(&path)?;
+        self.focus_instance(&path, source_date)?;
         Ok(())
     }
 
     fn stretch(
         &mut self,
         path: &std::path::Path,
+        source_date: NaiveDate,
         boundary: Boundary,
         direction: i32,
     ) -> Result<()> {
@@ -1059,9 +1367,10 @@ impl App {
             return Ok(());
         };
         let mut document = record.document.clone();
+        let mut span = document.facts.span(source_date);
         let target = match boundary {
-            Boundary::Start => &mut document.facts.start,
-            Boundary::End => &mut document.facts.end,
+            Boundary::Start => &mut span.start,
+            Boundary::End => &mut span.end,
         };
         let next = i32::from(target.0) + direction * i32::from(self.config.slot_minutes);
         ensure!(
@@ -1069,7 +1378,7 @@ impl App {
             "The boundary must stay within the day"
         );
         *target = Time(next as u16);
-        document.facts.validate()?;
+        document.facts.set_span(source_date, span)?;
         self.store.update_event(path, document)?;
         self.follow_boundary(path, boundary);
         Ok(())
@@ -1103,9 +1412,9 @@ impl App {
                 Boundary::Start => event.occurrence.start.0,
                 Boundary::End => event.occurrence.end.0 - 1,
             };
-            self.time = Time(minute / self.config.slot_minutes * self.config.slot_minutes);
-            self.date = event.occurrence.date;
-            self.reveal_cursor();
+            if self.focus_occurrence_at(event, minute).is_err() {
+                self.mode = Mode::Browse;
+            }
         } else {
             self.mode = Mode::Browse;
         }

@@ -6,7 +6,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use uuid::Uuid;
 
 use crate::{
-    model::{Event, Task, Time, parse_duration},
+    model::{Event, Task, TaskKind, Time, parse_duration},
     storage::Document,
 };
 
@@ -19,7 +19,7 @@ pub struct Field {
 #[derive(Clone, Debug)]
 pub enum Kind {
     Event { task: Option<String> },
-    Task,
+    Task { parent: Option<String> },
     GoToDate,
     Search,
     Command,
@@ -136,16 +136,25 @@ impl Form {
     }
 
     pub fn task(date: NaiveDate) -> Self {
+        Self::subtask(date, None)
+    }
+
+    pub fn subtask(date: NaiveDate, parent: Option<String>) -> Self {
+        let child = parent.is_some();
         Self {
-            kind: Kind::Task,
+            kind: Kind::Task { parent },
             fields: vec![
                 Field {
                     label: "Title",
                     value: String::new(),
                 },
                 Field {
-                    label: "Deadline (MM-DD or YYYY-MM-DD)",
-                    value: date.to_string(),
+                    label: "Deadline (blank inherits parent)",
+                    value: if child {
+                        String::new()
+                    } else {
+                        date.to_string()
+                    },
                 },
                 Field {
                     label: "Estimated time (e.g. 2h)",
@@ -154,6 +163,10 @@ impl Form {
                 Field {
                     label: "Description (optional)",
                     value: String::new(),
+                },
+                Field {
+                    label: "Type (task or group; group ignores estimate)",
+                    value: "task".into(),
                 },
             ],
             active: 0,
@@ -206,12 +219,19 @@ impl Form {
         } else {
             input.to_owned()
         };
-        let date = NaiveDate::parse_from_str(&date_text, "%Y-%m-%d")
-            .context("Use a valid date: MM-DD (this year) or YYYY-MM-DD")?;
+        let date = if input.is_empty() && matches!(&self.kind, Kind::Task { parent: Some(_) }) {
+            None
+        } else {
+            Some(
+                NaiveDate::parse_from_str(&date_text, "%Y-%m-%d")
+                    .context("Use a valid date: MM-DD (this year) or YYYY-MM-DD")?,
+            )
+        };
         match &self.kind {
             Kind::Search | Kind::Command => unreachable!("handled before date parsing"),
-            Kind::GoToDate => Ok(Submission::GoToDate(date)),
+            Kind::GoToDate => Ok(Submission::GoToDate(date.unwrap())),
             Kind::Event { task } => {
+                let date = date.unwrap();
                 let start = Time::try_from(value(2).to_owned())?;
                 let length = value(3).to_ascii_lowercase();
                 let end =
@@ -241,6 +261,7 @@ impl Form {
                     rrule,
                     timezone,
                     skips: Vec::new(),
+                    overrides: Default::default(),
                     extra: Default::default(),
                 };
                 facts.validate()?;
@@ -249,11 +270,23 @@ impl Form {
                     body: body(value(4)),
                 }))
             }
-            Kind::Task => {
+            Kind::Task { parent } => {
+                let kind = match value(4) {
+                    "task" => TaskKind::Task,
+                    "group" => TaskKind::Group,
+                    _ => anyhow::bail!("Type must be task or group"),
+                };
                 let facts = Task {
                     title: value(0).into(),
                     deadline: date,
-                    minutes: parse_duration(value(2))?,
+                    minutes: if kind == TaskKind::Group {
+                        0
+                    } else {
+                        parse_duration(value(2))?
+                    },
+                    kind,
+                    parent: parent.clone(),
+                    completed: false,
                     extra: Default::default(),
                 };
                 facts.validate()?;

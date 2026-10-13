@@ -47,16 +47,29 @@ amendments to [the product vision](vision.md).
   Ambiguous times choose the first valid instant; nonexistent end times retain
   nominal duration. Midnight-crossing conversions split into two display rows.
 - `d` on a series adds a skip for only the hovered occurrence; `u` restores it.
-  Space, m, q and o change the entire series. There are no per-occurrence edit
-  overrides: skip the original and create a separate replacement for exceptions.
-  Moving shifts weekdays, the repeat end and skip dates; explicit advanced date
-  filters remain and must admit the new first date. These rules appear in help.
+  Space, m and q affect only that occurrence, including the first occurrence.
+  The root date, times, repeat rule and zone remain intact. Source-date-keyed
+  `overrides` in the same file store replacement date/start/end in the source
+  zone. Exceptions remain navigable outside the original repeat window;
+  overlapping exceptions retain distinct identities. Deleting an exception
+  removes it and skips its original date. Returning to the original schedule
+  removes the exception. `o` continues editing the series; existing exceptions
+  retain their own times and must still refer to valid original occurrences.
 - A separate task screen with title, estimate, unblocked time, and deadline.
   It shares the calendar's rules, seven-row layout, and subdued gray selection.
   Titles take 50% of the table width; the other fields share the remaining half.
   The list scrolls to keep the selected task visible. `t` or Tab switches screens;
-  uppercase `T` goes to today in the calendar. Tasks sort by deadline.
+  uppercase `T` goes to today in the calendar. Roots and siblings sort by their
+  effective deadline, with indented children kept beneath their parent.
   Carrying a task creates one linked event, then ends.
+- Nested groups calculate estimates and unblocked time from descendant work
+  tasks. Each step has one parent and an estimate; groups have no direct budget
+  or event allocation. Children inherit deadlines unless explicitly set.
+  `a` creates a task or group, `s` adds a child, `h/l` navigates the tree,
+  `x` completes/reopens a work task. Completed records remain on disk and in
+  estimates, contribute zero unblocked time, and are hidden by default.
+  `:set show-completed true/false` changes visibility. Search expands ancestors
+  of matching visible-status tasks. See [subtasks details](subtasks-plan.md).
 - Markdown files with YAML facts, arbitrary Markdown descriptions, and
   editable relative task links. The `o` editor copy shows task titles and accepts
   exact titles for relinking; stable file references remain on disk.
@@ -76,8 +89,11 @@ amendments to [the product vision](vision.md).
   its Sunday–Saturday week. `/` searches titles on the current screen, ignoring case; Enter
   jumps to the first match. `n` / `N` cycle and wrap through the results.
   Escape from the normal view clears the search.
-- `w` / `b` jump to the next / previous event in chronological order, including
-  overlaps and other dates, stopping at either end of the event list.
+- `w` jumps to the next event's start in chronological order, including overlaps
+  and other dates. `b` first jumps to the hovered block's first occupied cell;
+  from there or empty space, it jumps to the previous event's start. Navigation
+  stops at either end. A converted block crossing midnight uses its actual
+  starting day, preserving the hovered occurrence and overlap selection.
 - `e` jumps to the hovered block's last occupied cell, keeping that event hovered
   for end stretching. From empty space or its final cell, jump to the next
   block's end. Recurring blocks use the hovered occurrence, following converted
@@ -112,6 +128,10 @@ amendments to [the product vision](vision.md).
   including future blocks. This avoids discarding scheduled work while the
   intended behavior is still open. Restoring that task restores the allocation
   relationship. Missing task links are inert references, not loading errors.
+- Nonempty groups cannot be deleted through `d` or the editor. Move or delete
+  their children first. Missing parents leave children visible at the root;
+  cycles, invalid parent paths, work-task parents and event links to known
+  groups are rejected. Reparenting preserves file identity and event links.
 - Task deadlines are dates, not timestamps. Events use local wall-clock times
   for one-off records. Recurring records use source-zone clock times and are
   converted to the calendar zone. Tasks have estimates in whole minutes.
@@ -123,8 +143,8 @@ amendments to [the product vision](vision.md).
 - Direct overnight event inputs. An event may end at 24:00; source events
   crossing midnight need two records. Zoned display conversions can cross
   midnight without altering those source facts.
-- Subdaily recurrence frequencies, multiple daily start times, RDATE/EXRULE,
-  and edited-occurrence overrides. Unsupported recurrence aliases are rejected.
+- Subdaily recurrence frequencies, multiple daily start times, and RDATE/EXRULE.
+  Unsupported recurrence aliases are rejected.
 - Additional calendar views, richer form editing, and automatic file watching.
 - Persistent undo, redo, multi-process coordination, and indexing for very
   large calendars. Writes validate the resulting data set before committing;

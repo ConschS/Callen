@@ -5,4 +5,5 @@ pub mod form;
 pub mod model;
 pub mod recurrence;
 pub mod storage;
+pub mod tasks;
 pub mod ui;

@@ -72,6 +72,28 @@ impl fmt::Display for Time {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventOverride {
+    pub date: NaiveDate,
+    pub start: Time,
+    pub end: Time,
+}
+
+impl EventOverride {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.start < self.end && self.end.0 <= 1440,
+            "Event end must be after its start, within the same day"
+        );
+        Ok(())
+    }
+
+    pub fn duration(&self) -> u32 {
+        u32::from(self.end.0 - self.start.0)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Event {
     pub title: String,
@@ -88,6 +110,8 @@ pub struct Event {
     pub timezone: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skips: Vec<NaiveDate>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub overrides: BTreeMap<NaiveDate, EventOverride>,
     #[serde(flatten)]
     pub extra: ExtraFields,
 }
@@ -115,15 +139,15 @@ impl Event {
         ] {
             ensure!(
                 !self.extra.contains_key(key),
-                "Use rrule, timezone, and skips for recurrence; unsupported metadata: {key}"
+                "Use rrule, timezone, skips, and overrides for recurrence; unsupported metadata: {key}"
             );
         }
         if self.rrule.is_some() {
             crate::recurrence::Schedule::new(self)?;
         } else {
             ensure!(
-                self.timezone.is_none() && self.skips.is_empty(),
-                "timezone and skips require a recurrence rule"
+                self.timezone.is_none() && self.skips.is_empty() && self.overrides.is_empty(),
+                "timezone, skips, and overrides require a recurrence rule"
             );
         }
         if let Some(link) = &self.task {
@@ -140,16 +164,75 @@ impl Event {
         u32::from(self.end.0 - self.start.0)
     }
 
+    pub fn span(&self, source_date: NaiveDate) -> EventOverride {
+        self.overrides
+            .get(&source_date)
+            .cloned()
+            .unwrap_or(EventOverride {
+                date: if self.rrule.is_some() {
+                    source_date
+                } else {
+                    self.date
+                },
+                start: self.start,
+                end: self.end,
+            })
+    }
+
+    pub fn set_span(&mut self, source_date: NaiveDate, span: EventOverride) -> Result<()> {
+        span.validate()?;
+        if self.rrule.is_some() {
+            if span
+                == (EventOverride {
+                    date: source_date,
+                    start: self.start,
+                    end: self.end,
+                })
+            {
+                self.overrides.remove(&source_date);
+            } else {
+                self.overrides.insert(source_date, span);
+            }
+        } else {
+            self.date = span.date;
+            self.start = span.start;
+            self.end = span.end;
+        }
+        self.validate()
+    }
+
     pub fn intersects(&self, date: NaiveDate, time: Time, step: u16) -> bool {
         self.date == date && self.start.0 < time.0.saturating_add(step) && self.end > time
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskKind {
+    #[default]
+    Task,
+    Group,
+}
+
+impl TaskKind {
+    fn is_task(&self) -> bool {
+        *self == Self::Task
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Task {
     pub title: String,
-    pub deadline: NaiveDate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<NaiveDate>,
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub minutes: u32,
+    #[serde(default, skip_serializing_if = "TaskKind::is_task")]
+    pub kind: TaskKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub completed: bool,
     #[serde(flatten)]
     pub extra: ExtraFields,
 }
@@ -157,13 +240,46 @@ pub struct Task {
 impl Task {
     pub fn validate(&self) -> Result<()> {
         validate_title(&self.title)?;
-        ensure!(self.minutes > 0, "Task duration must be positive");
+        if self.kind == TaskKind::Group {
+            ensure!(
+                self.minutes == 0,
+                "Groups calculate their estimate from subtasks; omit minutes"
+            );
+            ensure!(
+                !self.completed,
+                "Group completion is calculated from its subtasks"
+            );
+        } else {
+            ensure!(self.minutes > 0, "Task duration must be positive");
+        }
+        ensure!(
+            self.deadline.is_some() || self.parent.is_some(),
+            "Root tasks and groups require a deadline"
+        );
+        if let Some(parent) = &self.parent {
+            let name = parent.strip_prefix("./").unwrap_or("");
+            ensure!(
+                name.ends_with(".md") && name.len() > 3 && !name.contains(['/', '\\']),
+                "Parent links must look like ./<filename>.md"
+            );
+        }
         Ok(())
     }
 
     pub fn unblocked(&self, allocated: u32) -> u32 {
-        self.minutes.saturating_sub(allocated)
+        if self.completed {
+            0
+        } else {
+            self.minutes.saturating_sub(allocated)
+        }
     }
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn validate_title(title: &str) -> Result<()> {

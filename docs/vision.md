@@ -75,8 +75,9 @@ instead be included within the event view; that decision remains open.
 - Events can be viewed across different time spans and in different ways;
   the additional views are still to be defined.
 - Movement feels like navigating a spreadsheet, using Vim bindings.
-- `h/j/k/l` navigate cells, including empty cells. `w` / `b` jump to the next
-  or previous event in time order, including events on other dates.
+- `h/j/k/l` navigate cells, including empty cells. `w` jumps to the next event's
+  start. `b` goes to the hovered event's start first, then the previous event's
+  start when pressed there again, including events on other dates.
 - `e` jumps to the end of the hovered block.
 - `0` / `$` jumps to the first / last time cell of the day.
 - Time cells use 15-minute intervals by default. Events may start or end at any
@@ -115,17 +116,20 @@ instead be included within the event view; that decision remains open.
 
 ### Task view
 
-- A simple list of task rows.
+- A tree of task rows, with groups containing estimable steps or smaller groups.
 - Match the event view's visual style: thin grid rules, terminal-default text,
   seven evenly spaced rows, and the same subdued gray selection color.
 - `t` and Tab switch between task and event views. Use uppercase `T` for today.
 - Each row has four fields: task title, time, unblocked time, and deadline.
-- Every task has a deadline.
-- Finishing a task means deleting it; there is no separate completed-task
-  state or completed-task list.
+- Root tasks and groups have deadlines. Children inherit their parent's deadline
+  unless they set an explicit one.
+- `x` completes or reopens an individual step. Completed tasks stay in Markdown,
+  hidden by default, and remain in project estimates with zero unblocked time.
+  `:set show-completed true/false` controls visibility. Groups calculate their
+  completion from their children; empty groups remain unfinished.
 - Deleting a task preserves its past event blocks in the calendar.
-- Tasks are sorted by due date, earliest first, so overdue tasks appear at
-  the top.
+- Roots and siblings are sorted by effective due date, earliest first, with
+  children kept beneath their parent.
 - Time is the task's total estimated duration. Unblocked time is the portion
   of that duration not yet allocated to linked calendar events. For example,
   a two-hour task with 30 minutes scheduled shows `2h` and `1h 30m` respectively.
@@ -135,6 +139,15 @@ instead be included within the event view; that decision remains open.
 - Enter how long a task takes, then block out that amount of time.
 - Use `j` and `k` to move down and up through task rows, hovering over a task.
 - `gg` / `G` jumps to the first / last task.
+- `h/l` collapses/expands groups or moves to the parent/first child. Search
+  reveals matches inside collapsed groups.
+- `a` creates a task or group; `s` adds a child to the hovered group. Groups
+  calculate their estimate and unblocked time from descendant work tasks and
+  receive no direct calendar blocks. Each child's unblocked time is calculated
+  separately so overbooking one step cannot consume another step's budget.
+- Every task has at most one parent; groups can nest and cannot form cycles.
+  Each record remains a separate Markdown file with a stable parent link.
+- Deleting a nonempty group requires moving or deleting its children first.
 - Press uppercase `A` on the hovered task to move to the event view carrying
   that task's data. A visible UI indication shows that a task is being carried.
 - In the event view, press lowercase `a` to create an event that allocates time
@@ -171,11 +184,12 @@ instead be included within the event view; that decision remains open.
 ### Recurrence behavior
 
 - Allow deletion of a single occurrence of a recurring event.
-- Do not support editing a single occurrence within the series. For a special
-  case, delete that occurrence and create a separate event file with the desired
-  details using the normal fast creation workflow.
-- Stretching a recurring event changes the whole series, not just the hovered
-  occurrence. Document this behavior clearly.
+- Direct calendar controls (`m`, Space, `q`, `d`) affect only the hovered
+  occurrence, preserving the root event's date, times and repeat rule.
+- Record moved/resized/quantized occurrences as exceptions inside the series
+  file, keyed by original source-zone date. Deleting an edited occurrence skips
+  its original date so the root occurrence does not return.
+- `o` continues opening the series file to edit the root schedule and rule.
 - Store skipped occurrences in a skip list within the series file. The exact
   field name and entry syntax remain open.
 
@@ -190,8 +204,8 @@ instead be included within the event view; that decision remains open.
 - Provide friendly recurrence inputs in the creation menu that write the rule
   into the file.
 - Specify the series time zone so local-time recurrence has explicit meaning.
-- Use the agreed skip list for excluded occurrences; its exact syntax remains
-  open. Edited-occurrence overrides are not part of the design.
+- Use the skip list for excluded occurrences and source-date-keyed `overrides`
+  for individual date/start/end replacements in the series' time zone.
 - Reference: [Google Calendar recurrence model](https://developers.google.com/workspace/calendar/api/concepts/events-calendars).
 - Reference: [Google Calendar instance edits](https://developers.google.com/workspace/calendar/api/guides/recurringevents).
 

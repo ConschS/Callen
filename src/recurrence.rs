@@ -7,7 +7,7 @@ use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
 use rrule::{Frequency, RRule, RRuleSet, Unvalidated};
 
-use crate::model::{Event, Time};
+use crate::model::{Event, EventOverride, Time};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Occurrence {
@@ -115,6 +115,30 @@ impl Schedule {
                 .is_some_and(|date| date.date_naive() == event.date),
             "The first date must match the repeat pattern and precede its end"
         );
+        if let Some(last) = event.overrides.keys().next_back() {
+            let mut remaining: BTreeSet<_> = event.overrides.keys().copied().collect();
+            for (source_date, span) in &event.overrides {
+                span.validate()?;
+                ensure!(
+                    (1..=9999).contains(&source_date.year())
+                        && (1..=9999).contains(&span.date.year()),
+                    "Occurrence exception dates must be in years 0001–9999"
+                );
+                ensure!(
+                    !schedule.skips.contains(source_date),
+                    "An occurrence cannot be both skipped and overridden"
+                );
+                datetime(zone, span.date, span.start)?;
+            }
+            schedule.visit(Some(*last), |start| {
+                remaining.remove(&start.date_naive());
+                !remaining.is_empty()
+            });
+            ensure!(
+                remaining.is_empty(),
+                "An override must refer to an existing occurrence of this series"
+            );
+        }
         Ok(schedule)
     }
 
@@ -139,15 +163,22 @@ impl Schedule {
         }
     }
 
-    fn end(&self, event: &Event, start: DateTime<Tz>) -> DateTime<Tz> {
-        let naive = start.date_naive().and_hms_opt(0, 0, 0).unwrap()
-            + Duration::minutes(i64::from(event.end.0));
+    pub fn bounds(
+        &self,
+        event: &Event,
+        source_date: NaiveDate,
+    ) -> Result<(DateTime<Tz>, DateTime<Tz>)> {
+        let span = event.span(source_date);
+        let start = datetime(self.zone, span.date, span.start)?;
+        let naive =
+            span.date.and_hms_opt(0, 0, 0).unwrap() + Duration::minutes(i64::from(span.end.0));
         let local = self.zone.from_local_datetime(&naive);
-        local
+        let end = local
             .earliest()
             .filter(|end| *end > start)
             .or_else(|| local.latest().filter(|end| *end > start))
-            .unwrap_or_else(|| start + Duration::minutes(i64::from(event.duration())))
+            .unwrap_or_else(|| start + Duration::minutes(i64::from(span.duration())));
+        Ok((start, end))
     }
 
     pub fn allocation(&self, event: &Event) -> u32 {
@@ -166,8 +197,11 @@ impl Schedule {
             return if exists { u32::MAX } else { 0 };
         }
         let mut total = 0u32;
-        self.visit(None, |start| {
-            total = total.saturating_add((self.end(event, start) - start).num_minutes() as u32);
+        self.visit(None, |original| {
+            let (start, end) = self
+                .bounds(event, original.date_naive())
+                .expect("validated occurrence");
+            total = total.saturating_add((end - start).num_minutes() as u32);
             total < u32::MAX
         });
         total
@@ -180,99 +214,142 @@ impl Schedule {
         to: NaiveDate,
         display_zone: Tz,
     ) -> Vec<Occurrence> {
-        // Time-zone conversion may move a start two dates across the date line.
         let through = to.checked_add_signed(Duration::days(2)).unwrap_or(to);
         let mut result = Vec::new();
-        self.visit(Some(through), |start| {
-            let source_date = start.date_naive();
-            let end = self.end(event, start);
-            let start = start.with_timezone(&display_zone);
-            let end = end.with_timezone(&display_zone);
-            let mut date = start.date_naive();
-            while date <= end.date_naive() {
-                let first = if date == start.date_naive() {
-                    (start.hour() * 60 + start.minute()) as u16
-                } else {
-                    0
-                };
-                let last = if date == end.date_naive() {
-                    (end.hour() * 60 + end.minute()) as u16
-                } else {
-                    1440
-                };
-                if first < last && (from..=to).contains(&date) {
-                    result.push(Occurrence {
-                        source_date,
-                        date,
-                        start: Time(first),
-                        end: Time(last),
-                    });
-                }
-                let Some(next) = date.succ_opt() else {
-                    break;
-                };
-                date = next;
+        self.visit(Some(through), |original| {
+            let source_date = original.date_naive();
+            if !event.overrides.contains_key(&source_date) {
+                result.extend(self.fragments(event, source_date, from, to, display_zone));
             }
             true
         });
+        // Exceptions can move either direction, far outside their original week.
+        for source_date in event.overrides.keys() {
+            result.extend(self.fragments(event, *source_date, from, to, display_zone));
+        }
+        result.sort_by_key(|occ| (occ.date, occ.start, occ.source_date));
         result
+    }
+
+    fn fragments(
+        &self,
+        event: &Event,
+        source_date: NaiveDate,
+        from: NaiveDate,
+        to: NaiveDate,
+        zone: Tz,
+    ) -> Vec<Occurrence> {
+        let (start, end) = self
+            .bounds(event, source_date)
+            .expect("validated occurrence");
+        split_occurrence(source_date, start, end, from, to, zone)
     }
 
     pub fn nearest(
         &self,
         event: &Event,
-        date: NaiveDate,
-        minute: Time,
-        display_zone: Tz,
+        target: (NaiveDate, Time, Option<NaiveDate>),
+        zone: Tz,
         reverse: bool,
         inclusive: bool,
     ) -> Option<Occurrence> {
-        let mut result = None;
-        self.visit(None, |start| {
-            let shown = start.with_timezone(&display_zone);
-            let position = (
-                shown.date_naive(),
-                Time((shown.hour() * 60 + shown.minute()) as u16),
-            );
-            let target = (date, minute);
-            let matches = if reverse {
-                position < target || (inclusive && position == target)
+        let primary = |source_date| {
+            let (start, end) = self
+                .bounds(event, source_date)
+                .expect("validated occurrence");
+            let date = start.with_timezone(&zone).date_naive();
+            split_occurrence(source_date, start, end, date, date, zone)
+                .into_iter()
+                .next()
+        };
+        let matches = |occ: &Occurrence| {
+            let order = if let Some(source_date) = target.2 {
+                (occ.date, occ.start, occ.source_date).cmp(&(target.0, target.1, source_date))
             } else {
-                position > target || (inclusive && position == target)
+                (occ.date, occ.start).cmp(&(target.0, target.1))
             };
-            if matches {
-                let occurrences = self.occurrences_for_start(event, start, display_zone);
-                result = occurrences.into_iter().next();
+            (if reverse {
+                order.is_lt()
+            } else {
+                order.is_gt()
+            }) || (inclusive && order.is_eq())
+        };
+        let mut result = None;
+        self.visit(None, |original| {
+            if event.overrides.contains_key(&original.date_naive()) {
+                return true;
+            }
+            let Some(occ) = primary(original.date_naive()) else {
+                return true;
+            };
+            if matches(&occ) {
+                result = Some(occ);
                 if !reverse {
                     return false;
                 }
-            } else if reverse && position >= target {
+            } else if reverse && (occ.date, occ.start) >= (target.0, target.1) {
                 return false;
             }
             true
         });
+        for source_date in event.overrides.keys() {
+            if let Some(occ) = primary(*source_date)
+                && matches(&occ)
+            {
+                let key = (occ.date, occ.start, occ.source_date);
+                if result.as_ref().is_none_or(|current: &Occurrence| {
+                    let current = (current.date, current.start, current.source_date);
+                    if reverse {
+                        key > current
+                    } else {
+                        key < current
+                    }
+                }) {
+                    result = Some(occ);
+                }
+            }
+        }
         result
     }
+}
 
-    fn occurrences_for_start(
-        &self,
-        event: &Event,
-        start: DateTime<Tz>,
-        display_zone: Tz,
-    ) -> Vec<Occurrence> {
-        let shown = start.with_timezone(&display_zone);
-        let end = self.end(event, start).with_timezone(&display_zone);
-        vec![Occurrence {
-            source_date: start.date_naive(),
-            date: shown.date_naive(),
-            start: Time((shown.hour() * 60 + shown.minute()) as u16),
-            end: if end.date_naive() != shown.date_naive() {
-                Time(1440)
-            } else {
-                Time((end.hour() * 60 + end.minute()) as u16)
-            },
-        }]
+fn split_occurrence(
+    source_date: NaiveDate,
+    start: DateTime<Tz>,
+    end: DateTime<Tz>,
+    from: NaiveDate,
+    to: NaiveDate,
+    zone: Tz,
+) -> Vec<Occurrence> {
+    let start = start.with_timezone(&zone);
+    let end = end.with_timezone(&zone);
+    let mut date = start.date_naive();
+    let mut result = Vec::new();
+    while date <= end.date_naive() {
+        let first = if date == start.date_naive() {
+            (start.hour() * 60 + start.minute()) as u16
+        } else {
+            0
+        };
+        let last = if date == end.date_naive() {
+            (end.hour() * 60 + end.minute()) as u16
+        } else {
+            1440
+        };
+        if first < last && (from..=to).contains(&date) {
+            result.push(Occurrence {
+                source_date,
+                date,
+                start: Time(first),
+                end: Time(last),
+            });
+        }
+        let Some(next) = date.succ_opt() else {
+            break;
+        };
+        date = next;
     }
+    result
 }
 
 pub fn occurrences(
@@ -296,7 +373,7 @@ pub fn occurrences(
     })
 }
 
-/// Move the series as one record; never create an edited-occurrence override.
+/// Move only the selected occurrence. The root schedule always stays intact.
 pub fn move_event(
     event: &Event,
     source_date: NaiveDate,
@@ -304,7 +381,7 @@ pub fn move_event(
     start: Time,
     display_zone: Tz,
 ) -> Result<Event> {
-    let mut moved = event.clone();
+    let previous = event.span(source_date);
     let (date, start) = if let Some(zone) = &event.timezone {
         let zone: Tz = zone
             .parse()
@@ -317,87 +394,15 @@ pub fn move_event(
     } else {
         (date, start)
     };
-    let days = date - source_date;
-    moved.date = event
-        .date
-        .checked_add_signed(days)
-        .context("Date is out of the supported range")?;
-    moved.start = start;
-    moved.end = Time(
+    let end = Time(
         start
             .0
-            .checked_add(event.duration() as u16)
+            .checked_add(previous.duration() as u16)
             .filter(|end| *end <= 1440)
             .context("The moved event must end within its source day")?,
     );
-    if let Some(rule) = &event.rrule {
-        let delta = days.num_days().rem_euclid(7) as usize;
-        let weekdays = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"];
-        let shift_day = |day: &str| -> Result<String> {
-            let suffix = day
-                .get(day.len().saturating_sub(2)..)
-                .context("Invalid weekday")?;
-            let index = weekdays
-                .iter()
-                .position(|value| *value == suffix)
-                .context("Invalid weekday")?;
-            Ok(format!(
-                "{}{}",
-                &day[..day.len() - 2],
-                weekdays[(index + delta) % 7]
-            ))
-        };
-        let mut parts = Vec::new();
-        for part in rule.split(';') {
-            let (key, value) = part.split_once('=').context("Invalid recurrence rule")?;
-            let value = match key {
-                "BYDAY" if days.num_days() != 0 => value
-                    .split(',')
-                    .map(shift_day)
-                    .collect::<Result<Vec<_>>>()?
-                    .join(","),
-                "WKST" if days.num_days() != 0 => shift_day(value)?,
-                "UNTIL" => {
-                    let zone: Tz = event
-                        .timezone
-                        .as_ref()
-                        .unwrap()
-                        .parse()
-                        .map_err(|_| anyhow::anyhow!("Invalid timezone"))?;
-                    let end = chrono::NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%SZ")
-                        .context("Use a UTC UNTIL value")?
-                        .and_utc()
-                        .with_timezone(&zone)
-                        .naive_local()
-                        .checked_add_signed(
-                            days + Duration::minutes(i64::from(start.0) - i64::from(event.start.0)),
-                        )
-                        .context("Repeat end is out of range")?;
-                    zone.from_local_datetime(&end)
-                        .earliest()
-                        .context("Moved repeat end does not exist in its timezone")?
-                        .with_timezone(&Utc)
-                        .format("%Y%m%dT%H%M%SZ")
-                        .to_string()
-                }
-                _ => value.to_owned(),
-            };
-            parts.push(format!("{key}={value}"));
-        }
-        if rule.contains("FREQ=WEEKLY") && !rule.contains("WKST=") && delta != 0 {
-            parts.push(format!("WKST={}", weekdays[delta]));
-        }
-        moved.rrule = Some(parts.join(";"));
-        moved.skips = event
-            .skips
-            .iter()
-            .map(|date| {
-                date.checked_add_signed(days)
-                    .context("Skipped date is out of range")
-            })
-            .collect::<Result<Vec<_>>>()?;
-    }
-    moved.validate().context("Destination must fit the series rule; edit the series with o, or skip this occurrence and create a separate event")?;
+    let mut moved = event.clone();
+    moved.set_span(source_date, EventOverride { date, start, end })?;
     Ok(moved)
 }
 

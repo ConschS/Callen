@@ -9,6 +9,11 @@ import tempfile
 from terminal_smoke import Terminal
 
 
+def root_schedule(raw):
+    fields = ("date: ", "start: ", "end: ", "rrule: ", "timezone: ")
+    return tuple(line for line in raw.decode().splitlines() if line.startswith(fields))
+
+
 def main():
     binary = (Path(__file__).resolve().parents[1] / "target/debug/callen").resolve()
     with tempfile.TemporaryDirectory(prefix="callen-recurrence-") as temporary:
@@ -31,25 +36,32 @@ def main():
             terminal.send(b":w\r")
             terminal.wait_for(lambda: event.read_bytes() != original, "m confirms movement")
             moved = event.read_bytes()
-            assert f"date: {first + datetime.timedelta(days=1)}" in moved.decode()
+            assert root_schedule(moved) == root_schedule(original), "movement changed the root schedule"
+            assert "overrides:" in moved.decode()
+            assert str(first + datetime.timedelta(days=7)) in moved.decode()
+            assert f"date: {first + datetime.timedelta(days=8)}" in moved.decode()
             assert "07:15" in moved.decode() and "07:30" in moved.decode()
             assert len(list((root / "events").glob("*.md"))) == 1, "move created an instance file"
             terminal.send(b"d")
             assert event.read_bytes() == moved, "skip wrote before :w"
             terminal.send(b":w\r")
             terminal.wait_for(lambda: "skips:" in event.read_text(), "single occurrence deletion")
-            assert str(first + datetime.timedelta(days=8)) in event.read_text()
+            assert str(first + datetime.timedelta(days=7)) in event.read_text()
+            assert "overrides:" not in event.read_text(), "deleting an exception retained its replacement"
+            assert root_schedule(event.read_bytes()) == root_schedule(original)
             assert len(list((root / "events").glob("*.md"))) == 1, "skip deleted or multiplied the series"
             terminal.send(b"u:w\r")
             terminal.wait_for(lambda: event.read_bytes() == moved, "exact skip undo")
             terminal.send(b" l ")
             assert event.read_bytes() == moved, "stretch wrote before :w"
             terminal.send(b":w\r")
-            terminal.wait_for(lambda: "07:45" in event.read_text(), "Space confirms series stretching")
+            terminal.wait_for(lambda: "07:45" in event.read_text(), "Space confirms occurrence stretching")
+            assert root_schedule(event.read_bytes()) == root_schedule(original), "stretch changed the root schedule"
             terminal.send(b"u:w\r")
-            terminal.wait_for(lambda: event.read_bytes() == moved, "exact series stretch undo")
+            terminal.wait_for(lambda: event.read_bytes() == moved, "exact occurrence stretch undo")
             terminal.send(b"hmh\r:w\r")
             terminal.wait_for(lambda: event.read_bytes() != moved, "Enter confirms movement")
+            assert root_schedule(event.read_bytes()) == root_schedule(original)
             terminal.send(b"u:w\r")
             terminal.wait_for(lambda: event.read_bytes() == moved, "exact move undo")
             terminal.resize(44, 20)
@@ -74,7 +86,8 @@ def main():
         finally:
             terminal.close()
         assert "skips:" in event.read_text(), "ZZ did not persist a skip"
-    print("PTY recurrence passed: friendly creation, m/Enter movement, occurrence skips, series stretching, exact undo, restart, resize, :w, ZZ, ZQ")
+        assert root_schedule(event.read_bytes()) == root_schedule(original)
+    print("PTY recurrence passed: friendly creation, occurrence m/Enter movement, skips, stretching, unchanged root schedule, exact undo, restart, resize, :w, ZZ, ZQ")
 
 
 if __name__ == "__main__":

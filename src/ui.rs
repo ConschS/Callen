@@ -115,7 +115,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
                 .iter()
                 .any(|event| &event.path == path && event.facts().rrule.is_some())
             {
-                "series "
+                "occurrence "
             } else {
                 ""
             };
@@ -127,11 +127,18 @@ pub fn draw(frame: &mut Frame, app: &App) {
                 ),
             );
         }
-        Mode::Move { path, start, .. } => {
+        Mode::Move {
+            path,
+            start,
+            source_date,
+            ..
+        } => {
             let series = app.store.events.iter().find(|event| &event.path == path);
-            let duration = series.map_or(0, |event| event.facts().duration() as u16);
+            let duration = series.map_or(0, |event| {
+                event.facts().span(*source_date).duration() as u16
+            });
             let kind = if series.is_some_and(|event| event.facts().rrule.is_some()) {
-                "series "
+                "occurrence "
             } else {
                 ""
             };
@@ -418,9 +425,10 @@ fn calendar(frame: &mut Frame, app: &App, area: Rect) {
                 e.occurrence.date == date
                     && e.occurrence.start.0 < end
                     && e.occurrence.end.0 > start
-                    && !moving
-                        .as_ref()
-                        .is_some_and(|(index, _)| *index == e.event_index)
+                    && !moving.as_ref().is_some_and(|preview| {
+                        preview.event_index == e.event_index
+                            && preview.source_date == e.occurrence.source_date
+                    })
             })
             .collect();
         // Hovered events paint last so cycling exposes every overlapping title.
@@ -438,8 +446,8 @@ fn calendar(frame: &mut Frame, app: &App, area: Rect) {
             );
             event_title(frame, &event.title, title_area, style);
         }
-        if let Some((index, preview)) = &moving {
-            for target in preview.iter().filter(|target| {
+        if let Some(preview) = &moving {
+            for target in preview.occurrences.iter().filter(|target| {
                 target.date == date && target.start.0 < end && target.end.0 > start
             }) {
                 let title_area = grid.paint_event(
@@ -452,7 +460,7 @@ fn calendar(frame: &mut Frame, app: &App, area: Rect) {
                 );
                 event_title(
                     frame,
-                    &app.store.events[*index].facts().title,
+                    &app.store.events[preview.event_index].facts().title,
                     title_area,
                     Style::default().bg(CURSOR_COLOR),
                 );
@@ -565,6 +573,9 @@ fn wrap_event_title(title: &str, width: u16, height: u16) -> Vec<String> {
 }
 
 fn tasks(frame: &mut Frame, app: &App, area: Rect) {
+    let rows = app.task_rows();
+    let forest = app.store.task_forest();
+    let summaries = forest.summaries(&app.store);
     line(
         frame,
         Rect::new(area.x, area.y, area.width, 1),
@@ -573,11 +584,11 @@ fn tasks(frame: &mut Frame, app: &App, area: Rect) {
     );
     let slots = 7usize;
     let first = app.task_index.saturating_sub(slots - 1);
-    let last = (first + slots).min(app.store.tasks.len());
-    let count = if app.store.tasks.is_empty() {
+    let last = (first + slots).min(rows.len());
+    let count = if rows.is_empty() {
         "0 tasks".to_owned()
     } else {
-        format!("{}–{} of {}", first + 1, last, app.store.tasks.len())
+        format!("{}–{} of {}", first + 1, last, rows.len())
     };
     frame.render_widget(
         Paragraph::new(count)
@@ -629,9 +640,11 @@ fn tasks(frame: &mut Frame, app: &App, area: Rect) {
     }
     for row in 0..slots {
         let index = first + row;
-        let Some(task) = app.store.tasks.get(index) else {
+        let Some(task_row) = rows.get(index) else {
             continue;
         };
+        let task = &app.store.tasks[task_row.index];
+        let summary = summaries[task_row.index];
         let start = row_y(row) + 1;
         let end = row_y(row + 1);
         // The bottom rule is an underline on the row's last cell.
@@ -644,15 +657,38 @@ fn tasks(frame: &mut Frame, app: &App, area: Rect) {
         }
         let y = start + (row_height - 1) / 2;
         let facts = task.facts();
-        let due = if cell(3, y).width >= 10 {
-            facts.deadline.to_string()
+        let deadline = forest.deadlines[task_row.index];
+        let due = deadline.map_or_else(
+            || "?".into(),
+            |deadline| {
+                if cell(3, y).width >= 10 {
+                    deadline.to_string()
+                } else {
+                    deadline.format("%m-%d").to_string()
+                }
+            },
+        );
+        let marker = if facts.kind == crate::model::TaskKind::Group {
+            if app.task_collapsed(task_row.index) {
+                "▸ "
+            } else {
+                "▾ "
+            }
+        } else if facts.completed {
+            "✓ "
         } else {
-            facts.deadline.format("%m-%d").to_string()
+            ""
+        };
+        let indent = "  ".repeat(task_row.depth.min(usize::from(cell(0, y).width / 4)));
+        let orphan = if forest.orphans[task_row.index] {
+            "! "
+        } else {
+            ""
         };
         let values = [
-            facts.title.clone(),
-            format_duration(facts.minutes),
-            format_duration(facts.unblocked(app.store.allocated(task))),
+            format!("{indent}{orphan}{marker}{}", facts.title),
+            format_duration(summary.minutes),
+            format_duration(summary.unblocked),
             due,
         ];
         for (column, mut value) in values.into_iter().enumerate() {
@@ -661,14 +697,16 @@ fn tasks(frame: &mut Frame, app: &App, area: Rect) {
                 value.retain(|character| character != ' ');
                 if value.len() > usize::from(rect.width) {
                     let minutes = if column == 1 {
-                        facts.minutes
+                        summary.minutes
                     } else {
-                        facts.unblocked(app.store.allocated(task))
+                        summary.unblocked
                     };
                     value = format!("{minutes}m");
                 }
             }
-            let style = if column == 3 && facts.deadline < Local::now().date_naive() {
+            let style = if summary.completed {
+                Style::default().dim()
+            } else if column == 3 && deadline.is_some_and(|date| date < Local::now().date_naive()) {
                 Style::default().fg(COLORS[0])
             } else {
                 Style::default()
@@ -704,11 +742,11 @@ fn tasks(frame: &mut Frame, app: &App, area: Rect) {
             );
         }
     }
-    if app.store.tasks.is_empty() {
+    if rows.is_empty() {
         line(
             frame,
             cell(0, row_y(0) + 1),
-            "No tasks yet — a to add",
+            "No open tasks — a to add",
             Style::default().dim(),
         );
     }
@@ -722,7 +760,8 @@ fn form_view(frame: &mut Frame, form: &Form, area: Rect) {
     let title = match &form.kind {
         Kind::Event { task: Some(_) } => "Block time for task",
         Kind::Event { .. } => "New event",
-        Kind::Task => "New task",
+        Kind::Task { parent: Some(_) } => "New subtask",
+        Kind::Task { .. } => "New task or group",
         Kind::GoToDate => "Go to date",
         Kind::Search => "Search titles",
         Kind::Command => unreachable!("command prompt is drawn separately"),
@@ -834,10 +873,17 @@ fn help(frame: &mut Frame, area: Rect, scroll: u16) {
             "Move through calendar cells / task rows",
         ),
         ("[ ] / PgUp PgDn", "Previous / next week"),
-        ("w / b", "Next / previous event"),
+        ("w", "Next block's start"),
+        ("b", "Current block's start; repeat for previous"),
         ("e", "Block end; repeat for next block's end"),
         ("0 / $ (calendar)", "First / last time cell of the day"),
         ("gg / G (tasks)", "First / last task"),
+        ("h / l (tasks)", "Collapse/parent · expand/first child"),
+        ("s (tasks)", "Add a subtask to the hovered group"),
+        (
+            "x (tasks)",
+            "Complete/reopen task; :set show-completed true reveals finished tasks",
+        ),
         ("T", "Go to today"),
         (
             "g (calendar)",
@@ -885,10 +931,10 @@ fn help(frame: &mut Frame, area: Rect, scroll: u16) {
         "Repeat end: YYYY-MM-DD, 10 times, or blank to repeat forever.",
     ));
     text.push(Line::from(
-        "m, Space, q and o change the whole recurring series. d skips one date.",
+        "m, Space and q edit one occurrence; d skips it. o edits the series.",
     ));
     text.push(Line::from(
-        "To change one occurrence: d to skip, then a to create its replacement.",
+        "Exceptions stay in the series file; its original schedule stays intact.",
     ));
     text.push(Line::from("Esc closes help."));
     frame.render_widget(

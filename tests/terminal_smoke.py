@@ -120,7 +120,7 @@ def main():
             terminal.send(b"u:w\r")
             terminal.wait_for(lambda: event.read_bytes() == original, "exact end stretch undo")
             terminal.send(b"b")
-            terminal.send(b" h")
+            terminal.send(b"eb h")
             assert event.read_bytes() == original, "stretch wrote before :w"
             terminal.send(b"\x1b")
             terminal.send(b":w\r")
@@ -179,7 +179,7 @@ def main():
             terminal.close()
         assert all(path.read_bytes() == content for path, content in saved.items())
         assert len(list((root / "events").glob("*.md"))) == 1, "Ctrl-C saved a pending event"
-    print("PTY smoke passed: :w, ZZ, ZQ, QQ, pending edits, carry, e block end, stretch, undo, editor, resize, search, persistence, terminal restoration")
+    print("PTY smoke passed: :w, ZZ, ZQ, QQ, pending edits, carry, b/e block edges, stretch, undo, editor, resize, search, persistence, terminal restoration")
 
 
 if __name__ == "__main__":

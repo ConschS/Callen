@@ -14,7 +14,8 @@ use tempfile::NamedTempFile;
 
 use crate::{
     config::Config,
-    model::{Event, Task},
+    model::{Event, Task, TaskKind},
+    tasks::TaskForest,
 };
 
 #[derive(Clone, Debug)]
@@ -69,6 +70,9 @@ impl<T> Stored<T> {
 }
 
 impl Stored<Task> {
+    pub fn parent_link(&self) -> String {
+        format!("./{}", self.path.file_name().unwrap().to_string_lossy())
+    }
     pub fn link(&self) -> String {
         format!(
             "../tasks/{}",
@@ -188,12 +192,36 @@ impl Store {
         })
     }
 
+    pub fn update_task(&mut self, path: &Path, document: Document<Task>) -> Result<()> {
+        document.facts.validate()?;
+        self.apply(Change {
+            path: path.into(),
+            before: Some(self.known_raw(path)?),
+            after: Some(document.encode()?),
+        })
+    }
+
+    pub fn task_forest(&self) -> TaskForest {
+        TaskForest::new(&self.tasks).expect("loaded task hierarchy is validated")
+    }
+
     pub fn delete(&mut self, path: &Path) -> Result<()> {
+        self.check_task_deletion(path)?;
         self.apply(Change {
             path: path.into(),
             before: Some(self.known_raw(path)?),
             after: None,
         })
+    }
+
+    fn check_task_deletion(&self, path: &Path) -> Result<()> {
+        if let Some(index) = self.tasks.iter().position(|task| task.path == path) {
+            ensure!(
+                self.task_forest().children[index].is_empty(),
+                "This group has subtasks. Move or delete them before deleting the group."
+            );
+        }
+        Ok(())
     }
 
     pub fn undo(&mut self) -> Result<bool> {
@@ -211,6 +239,14 @@ impl Store {
     }
 
     pub fn allocated(&self, task: &Stored<Task>) -> u32 {
+        if task.facts().kind == TaskKind::Group {
+            let index = self
+                .tasks
+                .iter()
+                .position(|record| record.path == task.path)
+                .unwrap();
+            return self.task_forest().summaries(self)[index].allocated;
+        }
         if let Some(total) = self.allocation_cache.borrow().get(&task.path) {
             return *total;
         }
@@ -262,10 +298,98 @@ impl Store {
             document.facts.task = Some(task.facts().title.clone());
             return document.encode();
         }
+        if path.parent() == Some(self.root.join("tasks").as_path())
+            && let Ok(mut document) = Document::<Task>::parse(&raw)
+            && let Some(index) = self
+                .tasks
+                .iter()
+                .position(|task| document.facts.parent.as_ref() == Some(&task.parent_link()))
+        {
+            document.facts.parent = Some(self.task_label(index));
+            return document.encode();
+        }
         Ok(raw)
     }
 
+    pub fn task_label(&self, index: usize) -> String {
+        let forest = self.task_forest();
+        let mut titles = vec![self.tasks[index].facts().title.as_str()];
+        let mut parent = forest.parents[index];
+        while let Some(index) = parent {
+            titles.push(self.tasks[index].facts().title.as_str());
+            parent = forest.parents[index];
+        }
+        titles.reverse();
+        titles.join(" / ")
+    }
+
+    fn resolve_editor_parent(&self, path: &Path, before: &str, text: String) -> Result<String> {
+        let Ok(mut document) = Document::<Task>::parse(&text) else {
+            return Ok(text);
+        };
+        let Some(reference) = &document.facts.parent else {
+            return Ok(text);
+        };
+        let original = Document::<Task>::parse(before)
+            .ok()
+            .and_then(|doc| doc.facts.parent)
+            .filter(|link| link.starts_with("./"))
+            .or_else(|| {
+                self.tasks
+                    .iter()
+                    .find(|task| task.path == path)
+                    .and_then(|task| task.facts().parent.clone())
+            });
+        let original_index = self
+            .tasks
+            .iter()
+            .position(|task| original.as_ref() == Some(&task.parent_link()));
+        let link = if reference.trim().is_empty() {
+            None
+        } else if original_index.is_some_and(|index| {
+            reference == &self.task_label(index) || reference == &self.tasks[index].facts().title
+        }) {
+            original
+        } else if reference.starts_with("./") {
+            Some(reference.clone())
+        } else {
+            let matches: Vec<_> = self
+                .tasks
+                .iter()
+                .enumerate()
+                .filter(|(index, task)| {
+                    task.facts().kind == TaskKind::Group
+                        && (reference == &task.facts().title
+                            || reference == &self.task_label(*index))
+                })
+                .map(|(_, task)| task)
+                .collect();
+            match matches.as_slice() {
+                [task] => Some(task.parent_link()),
+                [] => anyhow::bail!(
+                    "No group named {reference:?}. Use its name, project path, or ./<filename>.md."
+                ),
+                tasks => anyhow::bail!(
+                    "Several groups match {reference:?}. Use a specific parent link: {}",
+                    tasks
+                        .iter()
+                        .map(|task| task.parent_link())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            }
+        };
+        if document.facts.parent == link {
+            return Ok(text);
+        }
+        document.facts.parent = link;
+        document.encode()
+    }
+
     fn resolve_editor_task(&self, path: &Path, before: &str, text: String) -> Result<String> {
+        if path.parent() == Some(self.root.join("tasks").as_path()) {
+            return self.resolve_editor_parent(path, before, text);
+        }
         if path.parent() != Some(self.root.join("events").as_path()) {
             return Ok(text);
         }
@@ -311,7 +435,7 @@ impl Store {
                     "Several tasks are named {reference:?}. Use a specific link: {}",
                     tasks
                         .iter()
-                        .map(|task| format!("{} (due {})", task.link(), task.facts().deadline))
+                        .map(|task| task.link())
                         .collect::<Vec<_>>()
                         .join(", ")
                 ),
@@ -332,6 +456,9 @@ impl Store {
         before: String,
         mut after: Option<String>,
     ) -> Result<()> {
+        if after.is_none() {
+            self.check_task_deletion(path)?;
+        }
         if after.as_ref() == Some(&before) {
             return Ok(());
         }
@@ -382,13 +509,23 @@ impl Store {
     }
 
     pub fn set_editor(&mut self, editor: &str) -> Result<()> {
+        let mut config = self.current_config()?;
+        config.set_editor(editor)?;
+        self.set_config(config)
+    }
+
+    pub fn set_show_completed(&mut self, show: bool) -> Result<()> {
+        let mut config = self.current_config()?;
+        config.show_completed = show;
+        self.set_config(config)
+    }
+
+    fn set_config(&mut self, config: Config) -> Result<()> {
         let path = self.root.join("config.yaml");
         let before = match self.pending.get(&path) {
             Some(change) => change.after.clone(),
             None => read_optional(&path)?,
         };
-        let mut config = self.current_config()?;
-        config.set_editor(editor)?;
         self.apply(Change {
             path,
             before,
@@ -519,12 +656,36 @@ impl Store {
                 &b.path,
             ))
         });
+        let forest = TaskForest::new(&tasks)?;
+        let deadlines: BTreeMap<_, _> = tasks
+            .iter()
+            .enumerate()
+            .map(|(index, task)| (task.path.clone(), forest.deadlines[index]))
+            .collect();
+        let links: BTreeMap<_, _> = tasks
+            .iter()
+            .map(|task| (task.link(), task.facts().kind))
+            .collect();
+        for event in &events {
+            if let Some(link) = &event.facts().task {
+                ensure!(
+                    links.get(link) != Some(&TaskKind::Group),
+                    "Event {:?} links to a group; choose an individual task",
+                    event.facts().title
+                );
+            }
+        }
         tasks.sort_by(|a, b| {
-            (a.facts().deadline, &a.facts().title, &a.path).cmp(&(
-                b.facts().deadline,
-                &b.facts().title,
-                &b.path,
-            ))
+            (
+                deadlines[&a.path].unwrap_or(chrono::NaiveDate::MAX),
+                &a.facts().title,
+                &a.path,
+            )
+                .cmp(&(
+                    deadlines[&b.path].unwrap_or(chrono::NaiveDate::MAX),
+                    &b.facts().title,
+                    &b.path,
+                ))
         });
         Ok((events, tasks))
     }

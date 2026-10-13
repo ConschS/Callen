@@ -11,6 +11,7 @@ pub struct Config {
     pub slot_minutes: u16,
     pub editor: Option<String>,
     pub timezone: String,
+    pub show_completed: bool,
 }
 
 impl Default for Config {
@@ -20,6 +21,7 @@ impl Default for Config {
             end_hour: 22,
             slot_minutes: 15,
             editor: None,
+            show_completed: false,
             timezone: env::var("TZ")
                 .ok()
                 .filter(|zone| zone.parse::<chrono_tz::Tz>().is_ok())

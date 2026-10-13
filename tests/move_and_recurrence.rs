@@ -4,7 +4,7 @@ use callen::{
     app::{App, Effect, Mode},
     config::Config,
     form::{Form, Submission},
-    model::{Event, Task, Time},
+    model::{Event, EventOverride, Task, Time},
     recurrence::{self, Schedule},
     storage::{Document, Store},
     ui,
@@ -46,6 +46,7 @@ fn event(start: u16, end: u16) -> Document<Event> {
             rrule: None,
             timezone: None,
             skips: vec![],
+            overrides: Default::default(),
             extra: Default::default(),
         },
         body: "\nKeep **these notes**.\n".into(),
@@ -69,9 +70,10 @@ fn move_preview_confirms_with_m_or_enter_preserves_records_and_undoes_once() {
             .create_task(Document {
                 facts: Task {
                     title: "Proposal".into(),
-                    deadline: date(),
+                    deadline: Some(date()),
                     minutes: 120,
                     extra: Default::default(),
+                    ..Default::default()
                 },
                 body: String::new(),
             })
@@ -331,7 +333,7 @@ fn deleting_an_occurrence_updates_one_skip_and_undo_restores_exact_series() {
 }
 
 #[test]
-fn stretch_and_quantize_on_later_occurrences_change_the_series_without_jumping_to_anchor() {
+fn stretch_and_quantize_change_only_the_hovered_occurrence() {
     let (_dir, mut app) = app();
     let mut doc = series("FREQ=WEEKLY;COUNT=4");
     doc.facts.start = Time(422);
@@ -345,7 +347,13 @@ fn stretch_and_quantize_on_later_occurrences_change_the_series_without_jumping_t
     press(&mut app, KeyCode::Enter);
     assert!(matches!(app.mode, Mode::Browse));
     let all = app.occurrences(date(), day("2026-10-20")).unwrap();
-    assert!(all.iter().all(|event| event.occurrence.start == Time(407)));
+    assert!(all.iter().all(|event| event.occurrence.start
+        == Time(if event.occurrence.source_date == later {
+            407
+        } else {
+            422
+        })));
+    assert_eq!(app.store.events[0].facts().start, Time(422));
     key(&mut app, 'u');
     app.time = Time(435);
     key(&mut app, 'q');
@@ -354,7 +362,11 @@ fn stretch_and_quantize_on_later_occurrences_change_the_series_without_jumping_t
         app.occurrences(date(), day("2026-10-20"))
             .unwrap()
             .iter()
-            .all(|event| event.occurrence.start == Time(420) && event.occurrence.end == Time(480))
+            .all(|event| if event.occurrence.source_date == later {
+                event.occurrence.start == Time(420) && event.occurrence.end == Time(480)
+            } else {
+                event.occurrence.start == Time(422) && event.occurrence.end == Time(487)
+            })
     );
     key(&mut app, 'u');
     assert_eq!(
@@ -402,7 +414,7 @@ fn navigation_search_and_rendering_follow_occurrences_across_weeks_and_skips() {
 }
 
 #[test]
-fn moving_a_weekly_series_shifts_weekdays_skips_and_end_without_instance_overrides() {
+fn moving_an_occurrence_keeps_the_root_rule_skips_and_end_unchanged() {
     let (_dir, mut app) = app();
     let mut doc = series("FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE;UNTIL=20261007T235959Z");
     doc.facts.skips.push(day("2026-09-23"));
@@ -417,16 +429,13 @@ fn moving_a_weekly_series_shifts_weekdays_skips_and_end_without_instance_overrid
     key(&mut app, 'm');
     assert_eq!((app.date, app.time), (day("2026-10-06"), Time(435)));
     assert_eq!(app.store.events.len(), 1);
-    assert_eq!(app.store.events[0].facts().date, day("2026-09-22"));
-    assert_eq!(app.store.events[0].facts().skips, vec![day("2026-09-24")]);
-    assert!(
-        app.store.events[0]
-            .facts()
-            .rrule
-            .as_ref()
-            .unwrap()
-            .contains("BYDAY=TU,TH")
+    assert_eq!(app.store.events[0].facts().date, date());
+    assert_eq!(app.store.events[0].facts().skips, vec![day("2026-09-23")]);
+    assert_eq!(
+        app.store.events[0].facts().rrule.as_deref(),
+        Some("FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE;UNTIL=20261007T235959Z")
     );
+    assert_eq!(app.store.events[0].facts().overrides.len(), 1);
     let actual = app
         .occurrences(day("2026-09-21"), day("2026-10-10"))
         .unwrap();
@@ -435,13 +444,14 @@ fn moving_a_weekly_series_shifts_weekdays_skips_and_end_without_instance_overrid
             .iter()
             .map(|event| event.occurrence.date)
             .collect::<Vec<_>>(),
-        ["2026-09-22", "2026-10-06", "2026-10-08"].map(day)
+        ["2026-09-21", "2026-10-06", "2026-10-07"].map(day)
     );
-    assert!(
-        actual
-            .iter()
-            .all(|event| event.occurrence.start == Time(435))
-    );
+    assert!(actual.iter().all(|event| event.occurrence.start
+        == Time(if event.occurrence.source_date == day("2026-10-05") {
+            435
+        } else {
+            420
+        })));
     key(&mut app, 'u');
     assert_eq!(app.store.raw(&path).unwrap(), original);
 }
@@ -453,9 +463,10 @@ fn linked_recurrences_count_each_occurrence_and_skips_restore_allocation() {
         .create_task(Document {
             facts: Task {
                 title: "Proposal".into(),
-                deadline: date(),
+                deadline: Some(date()),
                 minutes: 180,
                 extra: Default::default(),
+                ..Default::default()
             },
             body: String::new(),
         })
@@ -566,15 +577,43 @@ fn e_follows_the_whole_converted_block_through_midnight() {
 }
 
 #[test]
+fn b_returns_to_the_whole_converted_occurrence_start_then_skips_to_the_previous() {
+    let (_dir, mut app) = app();
+    let mut doc = series("FREQ=DAILY;COUNT=3");
+    doc.facts.start = Time(990);
+    doc.facts.end = Time(1080);
+    doc.facts.timezone = Some("America/Vancouver".into());
+    doc.facts.skips = vec![date() + Days::new(1)];
+    app.store.create_event(doc).unwrap();
+    let revision = app.store.revision();
+    app.date = date() + Days::new(2);
+    app.time = Time(1425);
+    key(&mut app, 'e');
+    assert_eq!((app.date, app.time), (date() + Days::new(3), Time(45)));
+    key(&mut app, 'b');
+    assert_eq!((app.date, app.time), (date() + Days::new(2), Time(1410)));
+    assert_eq!(
+        app.hovered_occurrence().unwrap().occurrence.source_date,
+        date() + Days::new(2)
+    );
+    key(&mut app, 'b');
+    assert_eq!((app.date, app.time), (date(), Time(1410)));
+    key(&mut app, 'b');
+    assert_eq!((app.date, app.time), (date(), Time(1410)));
+    assert_eq!(app.store.revision(), revision);
+}
+
+#[test]
 fn series_editor_reload_undo_and_display_zone_changes_refresh_views_and_allocation() {
     let (_dir, mut app) = app();
     app.store
         .create_task(Document {
             facts: Task {
                 title: "Proposal".into(),
-                deadline: date(),
+                deadline: Some(date()),
                 minutes: 300,
                 extra: Default::default(),
+                ..Default::default()
             },
             body: String::new(),
         })
@@ -618,7 +657,7 @@ fn series_editor_reload_undo_and_display_zone_changes_refresh_views_and_allocati
 }
 
 #[test]
-fn moving_a_midnight_conversion_moves_the_whole_block_and_previews_the_series() {
+fn moving_a_midnight_conversion_previews_only_the_hovered_occurrence() {
     let (_dir, mut app) = app();
     let mut doc = series("FREQ=DAILY;COUNT=2");
     doc.facts.start = Time(990);
@@ -633,11 +672,12 @@ fn moving_a_midnight_conversion_moves_the_whole_block_and_previews_the_series() 
     assert_eq!((app.date, app.time), (date(), Time(1410)));
     key(&mut app, 'l');
     assert_eq!(app.time, Time(1425));
-    let (_, preview) = app
+    let preview = app
         .move_preview(date(), date() + Days::new(3))
         .unwrap()
-        .unwrap();
-    assert_eq!(preview.len(), 4);
+        .unwrap()
+        .occurrences;
+    assert_eq!(preview.len(), 2);
     assert_eq!((preview[0].start, preview[0].end), (Time(1425), Time(1440)));
     assert_eq!((preview[1].start, preview[1].end), (Time(0), Time(75)));
     assert_eq!(app.store.raw(&path).unwrap(), original);
@@ -646,7 +686,11 @@ fn moving_a_midnight_conversion_moves_the_whole_block_and_previews_the_series() 
     key(&mut app, 'm');
     key(&mut app, 'j');
     key(&mut app, 'm');
-    assert_eq!(app.store.events[0].facts().date, date() + Days::new(1));
+    assert_eq!(app.store.events[0].facts().date, date());
+    assert_eq!(
+        app.store.events[0].facts().span(date()).date,
+        date() + Days::new(1)
+    );
     assert_eq!(
         (
             app.store.events[0].facts().start,
@@ -688,4 +732,325 @@ fn invalid_recurrence_never_saves_or_silently_becomes_a_oneoff() {
             .unwrap(),
         Effect::None
     );
+}
+
+#[test]
+fn first_occurrence_edits_preserve_root_allocation_persistence_and_exact_undo() {
+    let (_dir, mut app) = app();
+    app.store
+        .create_task(Document {
+            facts: Task {
+                title: "Proposal".into(),
+                deadline: Some(date()),
+                minutes: 240,
+                extra: Default::default(),
+                ..Default::default()
+            },
+            body: String::new(),
+        })
+        .unwrap();
+    let mut doc = series("FREQ=WEEKLY;COUNT=3");
+    doc.facts.task = Some(app.store.tasks[0].link());
+    doc.facts.extra.insert("owner".into(), "Me".into());
+    app.store.create_event(doc.clone()).unwrap();
+    app.store.save().unwrap();
+    let path = app.store.events[0].path.clone();
+    let original = app.store.raw(&path).unwrap();
+    app.store.clear_history();
+    for c in ['m', 'l', 'j', 'm'] {
+        key(&mut app, c);
+    }
+    let moved = app.store.raw(&path).unwrap();
+    assert_eq!((app.date, app.time), (date() + Days::new(1), Time(435)));
+    assert_eq!(app.store.allocated(&app.store.tasks[0]), 180);
+    for c in ['e', ' ', 'l', ' '] {
+        key(&mut app, c);
+    }
+    assert_eq!(app.store.allocated(&app.store.tasks[0]), 195);
+    let edited = app.store.raw(&path).unwrap();
+    let root = app.store.events[0].facts();
+    let mut without_exceptions = root.clone();
+    without_exceptions.overrides.clear();
+    assert_eq!(
+        Document {
+            facts: without_exceptions,
+            body: app.store.events[0].document.body.clone()
+        }
+        .encode()
+        .unwrap(),
+        original
+    );
+    assert_eq!(
+        root.span(date()),
+        EventOverride {
+            date: date() + Days::new(1),
+            start: Time(435),
+            end: Time(510)
+        }
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    app.store.save().unwrap();
+    let reopened = Store::open(app.store.root.clone()).unwrap();
+    assert_eq!(reopened.events.len(), 1);
+    assert_eq!(reopened.allocated(&reopened.tasks[0]), 195);
+    assert_eq!(reopened.events[0].facts().start, Time(420));
+    assert_eq!(
+        app.handle(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE))
+            .unwrap(),
+        Effect::Edit(path.clone())
+    );
+    key(&mut app, 'd');
+    assert_eq!(app.store.events[0].facts().skips, vec![date()]);
+    assert!(app.store.events[0].facts().overrides.is_empty());
+    assert_eq!(app.store.allocated(&app.store.tasks[0]), 120);
+    key(&mut app, 'u');
+    assert_eq!(app.store.raw(&path).unwrap(), edited);
+    key(&mut app, 'u');
+    assert_eq!(app.store.raw(&path).unwrap(), moved);
+    key(&mut app, 'u');
+    assert_eq!(app.store.raw(&path).unwrap(), original);
+    assert!(!app.store.undo().unwrap());
+    app.store.save().unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+}
+
+#[test]
+fn exceptions_moved_outside_the_series_range_remain_visible_and_navigable() {
+    let (_dir, mut app) = app();
+    let mut doc = series("FREQ=WEEKLY;COUNT=2");
+    doc.facts.overrides.insert(
+        date(),
+        EventOverride {
+            date: day("2026-12-01"),
+            start: Time(1000),
+            end: Time(1030),
+        },
+    );
+    doc.facts.overrides.insert(
+        date() + Days::new(7),
+        EventOverride {
+            date: day("2026-08-03"),
+            start: Time(200),
+            end: Time(300),
+        },
+    );
+    app.store.create_event(doc).unwrap();
+    app.date = day("2026-08-02");
+    app.time = Time(0);
+    assert_eq!(
+        app.occurrences(day("2026-08-01"), day("2026-08-07"))
+            .unwrap()
+            .len(),
+        1
+    );
+    key(&mut app, 'w');
+    assert_eq!((app.date, app.time), (day("2026-08-03"), Time(195)));
+    key(&mut app, 'w');
+    assert_eq!((app.date, app.time), (day("2026-12-01"), Time(990)));
+    key(&mut app, 'b');
+    assert_eq!(app.date, day("2026-08-03"));
+    key(&mut app, 'w');
+    key(&mut app, 'd');
+    assert_eq!(app.store.events[0].facts().date, date());
+    assert_eq!(app.store.events[0].facts().skips, vec![date()]);
+    assert_eq!(app.store.events[0].facts().overrides.len(), 1);
+    app.store.save().unwrap();
+    let reopened = Store::open(app.store.root.clone()).unwrap();
+    assert_eq!(reopened.events[0].facts().overrides.len(), 1);
+}
+
+#[test]
+fn overlapping_instances_of_one_series_keep_distinct_identity_during_navigation_and_edits() {
+    let (_dir, mut app) = app();
+    let mut doc = series("FREQ=DAILY;COUNT=3");
+    let destination = date() + Days::new(2);
+    for source_date in [date(), date() + Days::new(1)] {
+        doc.facts.overrides.insert(
+            source_date,
+            EventOverride {
+                date: destination,
+                start: Time(420),
+                end: Time(480),
+            },
+        );
+    }
+    app.store.create_event(doc).unwrap();
+    app.date = destination;
+    for source_date in [date(), date() + Days::new(1), destination] {
+        assert_eq!(
+            app.hovered_occurrence().unwrap().occurrence.source_date,
+            source_date
+        );
+        key(&mut app, 'w');
+    }
+    for source_date in [destination, date() + Days::new(1), date()] {
+        assert_eq!(
+            app.hovered_occurrence().unwrap().occurrence.source_date,
+            source_date
+        );
+        key(&mut app, 'b');
+    }
+    for c in ['m', 'l', 'm'] {
+        key(&mut app, c);
+    }
+    assert_eq!(
+        app.hovered_occurrence().unwrap().occurrence.source_date,
+        date()
+    );
+    for c in ['e', ' ', 'l', ' '] {
+        key(&mut app, c);
+    }
+    assert_eq!(
+        app.hovered_occurrence().unwrap().occurrence.source_date,
+        date()
+    );
+    assert_eq!(app.store.events[0].facts().span(date()).end, Time(510));
+    key(&mut app, 'd');
+    assert_eq!(app.store.events[0].facts().skips, vec![date()]);
+    assert!(!app.store.events[0].facts().overrides.contains_key(&date()));
+    assert_eq!(app.occurrences(destination, destination).unwrap().len(), 2);
+    assert_eq!(app.store.events[0].facts().start, Time(420));
+    assert_eq!(app.store.events[0].facts().end, Time(480));
+}
+
+#[test]
+fn invalid_exception_dates_times_and_skips_never_change_files() {
+    let (_dir, mut app) = app();
+    let baseline = series("FREQ=WEEKLY;COUNT=2");
+    let valid = EventOverride {
+        date: date() + Days::new(1),
+        start: Time(420),
+        end: Time(480),
+    };
+    for (source_date, span, skip) in [
+        (date() + Days::new(1), valid.clone(), false),
+        (date() + Days::new(14), valid.clone(), false),
+        (date(), valid.clone(), true),
+        (
+            date(),
+            EventOverride {
+                end: Time(400),
+                ..valid.clone()
+            },
+            false,
+        ),
+        (
+            date(),
+            EventOverride {
+                end: Time(1441),
+                ..valid.clone()
+            },
+            false,
+        ),
+    ] {
+        let mut doc = baseline.clone();
+        doc.facts.overrides.insert(source_date, span);
+        if skip {
+            doc.facts.skips.push(source_date);
+        }
+        assert!(app.store.create_event(doc).is_err());
+    }
+    let mut gap = series("FREQ=WEEKLY;COUNT=2");
+    gap.facts.date = day("2026-03-01");
+    gap.facts.timezone = Some("America/Vancouver".into());
+    gap.facts.overrides.insert(
+        gap.facts.date,
+        EventOverride {
+            date: day("2026-03-08"),
+            start: Time(150),
+            end: Time(210),
+        },
+    );
+    assert!(app.store.create_event(gap).is_err());
+    let mut oneoff = event(420, 480);
+    oneoff.facts.overrides.insert(date(), valid);
+    assert!(app.store.create_event(oneoff).is_err());
+    assert!(app.store.events.is_empty());
+    assert_eq!(
+        fs::read_dir(app.store.root.join("events")).unwrap().count(),
+        0
+    );
+}
+
+#[test]
+fn returning_an_occurrence_to_its_original_schedule_removes_the_exception() {
+    let (_dir, mut app) = app();
+    app.store
+        .create_event(series("FREQ=MONTHLY;COUNT=3"))
+        .unwrap();
+    let path = app.store.events[0].path.clone();
+    let original = app.store.raw(&path).unwrap();
+    app.store.clear_history();
+    let revision = app.store.revision();
+    key(&mut app, 'm');
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.store.revision(), revision);
+    for c in ['m', 'j', 'm'] {
+        key(&mut app, c);
+    }
+    let moved = app.store.raw(&path).unwrap();
+    assert_eq!(app.store.events[0].facts().overrides.len(), 1);
+    for c in ['m', 'k', 'm'] {
+        key(&mut app, c);
+    }
+    assert!(app.store.events[0].facts().overrides.is_empty());
+    assert_eq!(app.store.raw(&path).unwrap(), original);
+    key(&mut app, 'u');
+    assert_eq!(app.store.raw(&path).unwrap(), moved);
+    key(&mut app, 'u');
+    assert_eq!(app.store.raw(&path).unwrap(), original);
+}
+
+#[test]
+fn editor_changes_the_root_schedule_while_preserving_existing_exceptions() {
+    let (_dir, mut app) = app();
+    let mut doc = series("FREQ=WEEKLY;COUNT=3");
+    let original_date = date() + Days::new(7);
+    let exception = EventOverride {
+        date: date() + Days::new(8),
+        start: Time(540),
+        end: Time(600),
+    };
+    doc.facts.overrides.insert(original_date, exception.clone());
+    app.store.create_event(doc).unwrap();
+    app.store.save().unwrap();
+    let path = app.store.events[0].path.clone();
+    let original = app.store.raw(&path).unwrap();
+    assert_eq!(
+        app.handle(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE))
+            .unwrap(),
+        Effect::Edit(path.clone())
+    );
+    let mut edited = Document::<Event>::parse(&app.store.editor_text(&path).unwrap()).unwrap();
+    edited.facts.start = Time(435);
+    edited.facts.end = Time(495);
+    app.store
+        .editor_finished(&path, original.clone(), Some(edited.encode().unwrap()))
+        .unwrap();
+    let all = app.occurrences(date(), date() + Days::new(21)).unwrap();
+    assert_eq!(all.len(), 3);
+    assert!(
+        all.iter()
+            .all(|occ| if occ.occurrence.source_date == original_date {
+                occ.occurrence.date == exception.date
+                    && occ.occurrence.start == exception.start
+                    && occ.occurrence.end == exception.end
+            } else {
+                occ.occurrence.start == Time(435) && occ.occurrence.end == Time(495)
+            })
+    );
+    assert_eq!(
+        app.store.events[0].facts().overrides[&original_date],
+        exception
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    app.store.save().unwrap();
+    let reopened = Store::open(app.store.root.clone()).unwrap();
+    assert_eq!(reopened.events[0].facts().start, Time(435));
+    assert_eq!(
+        reopened.events[0].facts().overrides[&original_date],
+        exception
+    );
+    key(&mut app, 'u');
+    assert_eq!(app.store.raw(&path).unwrap(), original);
 }
