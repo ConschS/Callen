@@ -28,10 +28,7 @@ fn key(app: &mut App, c: char) {
 fn app() -> (tempfile::TempDir, App) {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path().to_owned()).unwrap();
-    let config = Config {
-        timezone: "UTC".into(),
-        ..Config::default()
-    };
+    let config = Config::default();
     (dir, App::new(store, config, date()))
 }
 fn event(start: u16, end: u16) -> Document<Event> {
@@ -44,7 +41,7 @@ fn event(start: u16, end: u16) -> Document<Event> {
             task: None,
             color: 2,
             rrule: None,
-            timezone: None,
+            repeat_end: None,
             skips: vec![],
             overrides: Default::default(),
             extra: Default::default(),
@@ -55,11 +52,10 @@ fn event(start: u16, end: u16) -> Document<Event> {
 fn series(rule: &str) -> Document<Event> {
     let mut doc = event(420, 480);
     doc.facts.rrule = Some(rule.into());
-    doc.facts.timezone = Some("UTC".into());
     doc
 }
-fn occurrences(event: &Event, from: &str, to: &str, zone: &str) -> Vec<recurrence::Occurrence> {
-    recurrence::occurrences(event, day(from), day(to), zone.parse().unwrap()).unwrap()
+fn occurrences(event: &Event, from: &str, to: &str) -> Vec<recurrence::Occurrence> {
+    recurrence::occurrences(event, day(from), day(to)).unwrap()
 }
 
 #[test]
@@ -201,20 +197,27 @@ fn friendly_repeat_inputs_create_rules_and_inclusive_end_dates() {
         form.fields[0].value = "Routine".into();
         form.fields[5].value = input.into();
         form.fields[6].value = ending.into();
-        form.fields[7].value = "UTC".into();
         let Submission::Event(doc) = form.submit().unwrap() else {
             panic!()
         };
-        assert_eq!(doc.facts.rrule.as_deref(), Some(expected));
-        assert_eq!(doc.facts.timezone.as_deref(), Some("UTC"));
+        assert_eq!(doc.facts.rrule.as_deref(), Some(input));
+        assert_eq!(
+            doc.facts.repeat_end.as_deref(),
+            (!ending.is_empty()).then_some(ending)
+        );
+        assert_eq!(
+            recurrence::event_rule(&doc.facts).unwrap().as_deref(),
+            Some(expected)
+        );
+        assert!(!doc.encode().unwrap().contains("rrule:"));
+        assert!(!doc.encode().unwrap().contains("timezone:"));
     }
-    let rule = recurrence::friendly_rule("daily", "2026-09-23", date(), "America/Vancouver")
+    let rule = recurrence::friendly_rule("daily", "2026-09-23", date())
         .unwrap()
         .unwrap();
-    assert!(rule.ends_with("UNTIL=20260924T065959Z"));
-    let mut doc = series(&rule);
-    doc.facts.timezone = Some("America/Vancouver".into());
-    let dates = occurrences(&doc.facts, "2026-09-21", "2026-09-25", "America/Vancouver");
+    assert!(rule.ends_with("UNTIL=20260923T235959Z"));
+    let doc = series(&rule);
+    let dates = occurrences(&doc.facts, "2026-09-21", "2026-09-25");
     assert_eq!(
         dates.iter().map(|occ| occ.date).collect::<Vec<_>>(),
         vec![date(), date() + Days::new(1), date() + Days::new(2)]
@@ -224,7 +227,7 @@ fn friendly_repeat_inputs_create_rules_and_inclusive_end_dates() {
 #[test]
 fn weekly_monthly_yearly_rules_expand_without_clamping_invalid_dates() {
     let doc = series("FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE,FR;COUNT=6");
-    let actual = occurrences(&doc.facts, "2026-09-21", "2026-10-10", "UTC");
+    let actual = occurrences(&doc.facts, "2026-09-21", "2026-10-10");
     let expected = [
         "2026-09-21",
         "2026-09-23",
@@ -240,7 +243,7 @@ fn weekly_monthly_yearly_rules_expand_without_clamping_invalid_dates() {
     let mut doc = series("FREQ=MONTHLY;COUNT=3");
     doc.facts.date = day("2026-01-31");
     assert_eq!(
-        occurrences(&doc.facts, "2026-01-01", "2026-06-01", "UTC")
+        occurrences(&doc.facts, "2026-01-01", "2026-06-01")
             .iter()
             .map(|occ| occ.date)
             .collect::<Vec<_>>(),
@@ -249,7 +252,7 @@ fn weekly_monthly_yearly_rules_expand_without_clamping_invalid_dates() {
     doc.facts.date = day("2024-02-29");
     doc.facts.rrule = Some("FREQ=YEARLY;COUNT=3".into());
     assert_eq!(
-        occurrences(&doc.facts, "2024-01-01", "2033-01-01", "UTC")
+        occurrences(&doc.facts, "2024-01-01", "2033-01-01")
             .iter()
             .map(|occ| occ.date)
             .collect::<Vec<_>>(),
@@ -258,7 +261,7 @@ fn weekly_monthly_yearly_rules_expand_without_clamping_invalid_dates() {
     doc.facts.date = day("2026-09-14");
     doc.facts.rrule = Some("FREQ=MONTHLY;BYDAY=2MO;COUNT=3".into());
     assert_eq!(
-        occurrences(&doc.facts, "2026-09-01", "2026-12-01", "UTC")
+        occurrences(&doc.facts, "2026-09-01", "2026-12-01")
             .iter()
             .map(|occ| occ.date)
             .collect::<Vec<_>>(),
@@ -267,38 +270,30 @@ fn weekly_monthly_yearly_rules_expand_without_clamping_invalid_dates() {
 }
 
 #[test]
-fn timezones_preserve_local_starts_across_dst_and_invalid_starts_do_not_consume_count() {
+fn recurrence_keeps_written_times_and_counts_across_clock_changes() {
     let mut doc = series("FREQ=DAILY;COUNT=3");
     doc.facts.date = day("2026-10-31");
     doc.facts.start = Time(540);
     doc.facts.end = Time(600);
-    doc.facts.timezone = Some("America/Vancouver".into());
-    let local = occurrences(&doc.facts, "2026-10-31", "2026-11-03", "America/Vancouver");
+    let actual = occurrences(&doc.facts, "2026-10-31", "2026-11-03");
+    assert_eq!(actual.len(), 3);
     assert!(
-        local
+        actual
             .iter()
             .all(|occ| occ.start == Time(540) && occ.end == Time(600))
-    );
-    let utc = occurrences(&doc.facts, "2026-10-31", "2026-11-03", "UTC");
-    assert_eq!(
-        utc.iter().map(|occ| occ.start).collect::<Vec<_>>(),
-        vec![Time(960), Time(1020), Time(1020)]
     );
     doc.facts.date = day("2026-03-01");
     doc.facts.start = Time(150);
     doc.facts.end = Time(210);
     doc.facts.rrule = Some("FREQ=WEEKLY;COUNT=3".into());
-    let actual = occurrences(&doc.facts, "2026-03-01", "2026-03-30", "America/Vancouver");
+    let actual = occurrences(&doc.facts, "2026-03-01", "2026-03-30");
     assert_eq!(
         actual.iter().map(|occ| occ.date).collect::<Vec<_>>(),
-        ["2026-03-01", "2026-03-15", "2026-03-22"].map(day)
+        ["2026-03-01", "2026-03-08", "2026-03-15"].map(day)
     );
     assert!(actual.iter().all(|occ| occ.start == Time(150)));
     doc.facts.date = day("2026-03-08");
-    assert!(
-        doc.facts.validate().is_err(),
-        "a nonexistent first start must fail clearly"
-    );
+    assert!(doc.facts.validate().is_ok());
 }
 
 #[test]
@@ -396,7 +391,7 @@ fn navigation_search_and_rendering_follow_occurrences_across_weeks_and_skips() {
         buffer
             .content
             .iter()
-            .any(|cell| cell.bg == Color::Rgb(152, 151, 26))
+            .any(|cell| cell.bg == Color::Rgb(178, 59, 43))
     );
     key(&mut app, 'w');
     assert_eq!(app.date, day("2026-10-12"));
@@ -492,33 +487,33 @@ fn linked_recurrences_count_each_occurrence_and_skips_restore_allocation() {
 }
 
 #[test]
-fn timezone_conversion_splits_midnight_and_delete_uses_source_date() {
+fn late_recurring_events_stay_on_their_written_day_and_delete_uses_original_date() {
     let (_dir, mut app) = app();
     let mut doc = series("FREQ=DAILY;COUNT=2");
-    doc.facts.start = Time(990); // 4:30pm Vancouver = 11:30pm UTC in September.
-    doc.facts.end = Time(1080);
-    doc.facts.timezone = Some("America/Vancouver".into());
+    doc.facts.start = Time(1380);
+    doc.facts.end = Time(1440);
     app.store.create_event(doc).unwrap();
     let all = app.occurrences(date(), date() + Days::new(2)).unwrap();
-    assert_eq!(all.len(), 4);
+    assert_eq!(all.len(), 2);
     assert_eq!(
         (all[0].occurrence.start, all[0].occurrence.end),
-        (Time(1410), Time(1440))
+        (Time(1380), Time(1440))
     );
     app.date += chrono::Duration::days(1);
     app.time = Time(0);
-    assert_eq!(
-        app.hovered_occurrence().unwrap().occurrence.source_date,
-        date()
-    );
+    assert!(app.hovered_event().is_none());
+    app.time = Time(1380);
     key(&mut app, 'd');
-    assert_eq!(app.store.events[0].facts().skips, vec![date()]);
+    assert_eq!(
+        app.store.events[0].facts().skips,
+        vec![date() + Days::new(1)]
+    );
     assert!(app.hovered_event().is_none());
     assert_eq!(
         app.occurrences(date(), date() + Days::new(2))
             .unwrap()
             .len(),
-        2
+        1
     );
 }
 
@@ -545,16 +540,15 @@ fn e_uses_the_hovered_repeat_and_advances_past_skipped_occurrences() {
 }
 
 #[test]
-fn e_follows_the_whole_converted_block_through_midnight() {
+fn e_follows_late_recurring_blocks_without_changing_their_dates() {
     let (_dir, mut app) = app();
     let mut doc = series("FREQ=DAILY;COUNT=2");
-    doc.facts.start = Time(990);
-    doc.facts.end = Time(1080);
-    doc.facts.timezone = Some("America/Vancouver".into());
+    doc.facts.start = Time(1350);
+    doc.facts.end = Time(1440);
     app.store.create_event(doc).unwrap();
-    app.time = Time(1425);
+    app.time = Time(1380);
     key(&mut app, 'e');
-    assert_eq!((app.date, app.time), (date() + Days::new(1), Time(45)));
+    assert_eq!((app.date, app.time), (date(), Time(1425)));
     assert_eq!(
         app.hovered_occurrence().unwrap().occurrence.source_date,
         date()
@@ -569,7 +563,7 @@ fn e_follows_the_whole_converted_block_through_midnight() {
     ));
     press(&mut app, KeyCode::Esc);
     key(&mut app, 'e');
-    assert_eq!((app.date, app.time), (date() + Days::new(2), Time(45)));
+    assert_eq!((app.date, app.time), (date() + Days::new(1), Time(1425)));
     assert_eq!(
         app.hovered_occurrence().unwrap().occurrence.source_date,
         date() + Days::new(1)
@@ -577,34 +571,33 @@ fn e_follows_the_whole_converted_block_through_midnight() {
 }
 
 #[test]
-fn b_returns_to_the_whole_converted_occurrence_start_then_skips_to_the_previous() {
+fn b_returns_to_the_late_occurrence_start_then_skips_to_the_previous() {
     let (_dir, mut app) = app();
     let mut doc = series("FREQ=DAILY;COUNT=3");
-    doc.facts.start = Time(990);
-    doc.facts.end = Time(1080);
-    doc.facts.timezone = Some("America/Vancouver".into());
+    doc.facts.start = Time(1350);
+    doc.facts.end = Time(1440);
     doc.facts.skips = vec![date() + Days::new(1)];
     app.store.create_event(doc).unwrap();
     let revision = app.store.revision();
     app.date = date() + Days::new(2);
     app.time = Time(1425);
     key(&mut app, 'e');
-    assert_eq!((app.date, app.time), (date() + Days::new(3), Time(45)));
+    assert_eq!((app.date, app.time), (date() + Days::new(2), Time(1425)));
     key(&mut app, 'b');
-    assert_eq!((app.date, app.time), (date() + Days::new(2), Time(1410)));
+    assert_eq!((app.date, app.time), (date() + Days::new(2), Time(1350)));
     assert_eq!(
         app.hovered_occurrence().unwrap().occurrence.source_date,
         date() + Days::new(2)
     );
     key(&mut app, 'b');
-    assert_eq!((app.date, app.time), (date(), Time(1410)));
+    assert_eq!((app.date, app.time), (date(), Time(1350)));
     key(&mut app, 'b');
-    assert_eq!((app.date, app.time), (date(), Time(1410)));
+    assert_eq!((app.date, app.time), (date(), Time(1350)));
     assert_eq!(app.store.revision(), revision);
 }
 
 #[test]
-fn series_editor_reload_undo_and_display_zone_changes_refresh_views_and_allocation() {
+fn series_editor_reload_and_undo_refresh_views_and_allocation() {
     let (_dir, mut app) = app();
     app.store
         .create_task(Document {
@@ -647,56 +640,54 @@ fn series_editor_reload_undo_and_display_zone_changes_refresh_views_and_allocati
     key(&mut app, 'r');
     assert_eq!(app.occurrences(date(), to).unwrap().len(), 4);
     assert_eq!(app.store.allocated(&app.store.tasks[0]), 240);
-    app.config.timezone = "America/Vancouver".into();
     assert!(
         app.occurrences(date(), to)
             .unwrap()
             .iter()
-            .all(|event| event.occurrence.start == Time(0))
+            .all(|event| event.occurrence.start == Time(420))
     );
 }
 
 #[test]
-fn moving_a_midnight_conversion_previews_only_the_hovered_occurrence() {
+fn moving_a_late_event_previews_only_the_hovered_occurrence() {
     let (_dir, mut app) = app();
     let mut doc = series("FREQ=DAILY;COUNT=2");
-    doc.facts.start = Time(990);
-    doc.facts.end = Time(1080);
-    doc.facts.timezone = Some("America/Vancouver".into());
+    doc.facts.start = Time(1350);
+    doc.facts.end = Time(1440);
     app.store.create_event(doc).unwrap();
     let path = app.store.events[0].path.clone();
     let original = app.store.raw(&path).unwrap();
     app.date = date() + Days::new(1);
-    app.time = Time(0); // Hover the continuation of the first block.
+    app.time = Time(1380);
     key(&mut app, 'm');
-    assert_eq!((app.date, app.time), (date(), Time(1410)));
-    key(&mut app, 'l');
-    assert_eq!(app.time, Time(1425));
+    assert_eq!((app.date, app.time), (date() + Days::new(1), Time(1350)));
+    key(&mut app, 'h');
+    assert_eq!(app.time, Time(1335));
     let preview = app
         .move_preview(date(), date() + Days::new(3))
         .unwrap()
         .unwrap()
         .occurrences;
-    assert_eq!(preview.len(), 2);
-    assert_eq!((preview[0].start, preview[0].end), (Time(1425), Time(1440)));
-    assert_eq!((preview[1].start, preview[1].end), (Time(0), Time(75)));
+    assert_eq!(preview.len(), 1);
+    assert_eq!((preview[0].start, preview[0].end), (Time(1335), Time(1425)));
+    assert_eq!(preview[0].source_date, date() + Days::new(1));
     assert_eq!(app.store.raw(&path).unwrap(), original);
     press(&mut app, KeyCode::Esc);
-    assert_eq!((app.date, app.time), (date() + Days::new(1), Time(0)));
+    assert_eq!((app.date, app.time), (date() + Days::new(1), Time(1380)));
     key(&mut app, 'm');
     key(&mut app, 'j');
     key(&mut app, 'm');
     assert_eq!(app.store.events[0].facts().date, date());
     assert_eq!(
-        app.store.events[0].facts().span(date()).date,
-        date() + Days::new(1)
+        app.store.events[0].facts().span(date() + Days::new(1)).date,
+        date() + Days::new(2)
     );
     assert_eq!(
         (
             app.store.events[0].facts().start,
             app.store.events[0].facts().end
         ),
-        (Time(990), Time(1080))
+        (Time(1350), Time(1440))
     );
     key(&mut app, 'u');
     assert_eq!(app.store.raw(&path).unwrap(), original);
@@ -716,9 +707,6 @@ fn invalid_recurrence_never_saves_or_silently_becomes_a_oneoff() {
     ] {
         assert!(app.store.create_event(series(rule)).is_err(), "{rule}");
     }
-    let mut doc = series("FREQ=WEEKLY");
-    doc.facts.timezone = Some("Somewhere".into());
-    assert!(app.store.create_event(doc).is_err());
     assert!(app.store.events.is_empty());
     assert_eq!(fs::read_dir(dir.path().join("events")).unwrap().count(), 0);
     let mut doc = series("FREQ=DAILY;COUNT=3");
@@ -950,18 +938,6 @@ fn invalid_exception_dates_times_and_skips_never_change_files() {
         }
         assert!(app.store.create_event(doc).is_err());
     }
-    let mut gap = series("FREQ=WEEKLY;COUNT=2");
-    gap.facts.date = day("2026-03-01");
-    gap.facts.timezone = Some("America/Vancouver".into());
-    gap.facts.overrides.insert(
-        gap.facts.date,
-        EventOverride {
-            date: day("2026-03-08"),
-            start: Time(150),
-            end: Time(210),
-        },
-    );
-    assert!(app.store.create_event(gap).is_err());
     let mut oneoff = event(420, 480);
     oneoff.facts.overrides.insert(date(), valid);
     assert!(app.store.create_event(oneoff).is_err());

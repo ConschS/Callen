@@ -1,13 +1,15 @@
 //! Small, explicit creation forms; parsing is shared with file validation.
 
+use std::collections::BTreeMap;
+
 use anyhow::{Context, Result, ensure};
 use chrono::{Datelike, Local, NaiveDate};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use uuid::Uuid;
+use crossterm::event::{KeyCode, KeyEvent};
 
 use crate::{
     model::{Event, Task, TaskKind, Time, parse_duration},
     storage::Document,
+    text_input::{EditMode, Editor},
 };
 
 #[derive(Clone, Debug)]
@@ -31,6 +33,8 @@ pub struct Form {
     pub fields: Vec<Field>,
     pub active: usize,
     pub error: Option<String>,
+    pub editor: Box<Editor>,
+    editors: BTreeMap<usize, Editor>,
 }
 
 pub enum Submission {
@@ -45,6 +49,8 @@ impl Form {
     pub fn command() -> Self {
         Self {
             kind: Kind::Command,
+            editor: Box::default(),
+            editors: BTreeMap::new(),
             fields: vec![Field {
                 label: "Command",
                 value: String::new(),
@@ -57,6 +63,8 @@ impl Form {
     pub fn search() -> Self {
         Self {
             kind: Kind::Search,
+            editor: Box::default(),
+            editors: BTreeMap::new(),
             fields: vec![Field {
                 label: "Title contains",
                 value: String::new(),
@@ -69,6 +77,8 @@ impl Form {
     pub fn go_to_date() -> Self {
         Self {
             kind: Kind::GoToDate,
+            editor: Box::default(),
+            editors: BTreeMap::new(),
             fields: vec![Field {
                 label: "Date (MM-DD or YYYY-MM-DD)",
                 value: String::new(),
@@ -96,6 +106,8 @@ impl Form {
         };
         Self {
             kind: Kind::Event { task: link },
+            editor: Box::default(),
+            editors: BTreeMap::new(),
             fields: vec![
                 Field {
                     label: "Title",
@@ -126,8 +138,8 @@ impl Form {
                     value: String::new(),
                 },
                 Field {
-                    label: "Time zone for repeating events",
-                    value: crate::config::Config::default().timezone,
+                    label: "Color (0–9)",
+                    value: "2".into(),
                 },
             ],
             active: 0,
@@ -143,6 +155,8 @@ impl Form {
         let child = parent.is_some();
         Self {
             kind: Kind::Task { parent },
+            editor: Box::default(),
+            editors: BTreeMap::new(),
             fields: vec![
                 Field {
                     label: "Title",
@@ -174,29 +188,69 @@ impl Form {
         }
     }
 
+    /// Escape leaves Insert/Visual mode before it can dismiss a form.
+    pub fn escape(&mut self) -> bool {
+        self.editor.escape(&self.fields[self.active].value)
+    }
+
     pub fn input(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Tab | KeyCode::Down => self.active = (self.active + 1) % self.fields.len(),
-            KeyCode::BackTab | KeyCode::Up => {
-                self.active = (self.active + self.fields.len() - 1) % self.fields.len()
-            }
-            KeyCode::Backspace => {
-                self.fields[self.active].value.pop();
-            }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.fields[self.active].value.clear()
-            }
-            KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                    && !c.is_control() =>
-            {
-                self.fields[self.active].value.push(c)
-            }
-            _ => (),
-        }
+        self.input_using_clipboard(key, None);
+    }
+
+    pub fn input_with_clipboard(
+        &mut self,
+        key: KeyEvent,
+        clipboard: &mut dyn crate::clipboard::Clipboard,
+    ) {
+        self.input_using_clipboard(key, Some(clipboard));
+    }
+
+    fn input_using_clipboard(
+        &mut self,
+        key: KeyEvent,
+        clipboard: Option<&mut dyn crate::clipboard::Clipboard>,
+    ) {
         self.error = None;
+        let next = match key.code {
+            KeyCode::Tab | KeyCode::Down => Some((self.active + 1) % self.fields.len()),
+            KeyCode::BackTab | KeyCode::Up => {
+                Some((self.active + self.fields.len() - 1) % self.fields.len())
+            }
+            KeyCode::Char('j' | 'k')
+                if self.editor.mode == EditMode::Normal
+                    && !self.editor.is_pending()
+                    && key.modifiers.is_empty() =>
+            {
+                Some(if key.code == KeyCode::Char('j') {
+                    (self.active + 1) % self.fields.len()
+                } else {
+                    (self.active + self.fields.len() - 1) % self.fields.len()
+                })
+            }
+            _ => None,
+        };
+        if let Some(next) = next {
+            if next == self.active {
+                return;
+            }
+            self.editor.finish_insert(&self.fields[self.active].value);
+            let mut editor = self.editors.remove(&next).unwrap_or_default();
+            editor.switch_mode(self.editor.mode);
+            editor.register = self.editor.register.clone();
+            let previous = std::mem::replace(&mut self.editor, Box::new(editor));
+            self.editors.insert(self.active, *previous);
+            self.active = next;
+        } else if let Some(clipboard) = clipboard {
+            if let Err(error) = self.editor.input_with_clipboard(
+                &mut self.fields[self.active].value,
+                key,
+                clipboard,
+            ) {
+                self.error = Some(format!("{error:#}"));
+            }
+        } else {
+            self.editor.input(&mut self.fields[self.active].value, key);
+        }
     }
 
     pub fn submit(&self) -> Result<Submission> {
@@ -249,17 +303,25 @@ impl Form {
                         );
                         Time(end as u16)
                     };
-                let rrule = crate::recurrence::friendly_rule(value(5), value(6), date, value(7))?;
-                let timezone = rrule.as_ref().map(|_| value(7).to_owned());
+                let rrule = crate::recurrence::friendly_rule(value(5), value(6), date)?
+                    .map(|_| value(5).to_owned());
+                let repeat_end = (!value(6).is_empty()).then(|| value(6).to_owned());
+                let color = value(7)
+                    .parse::<u8>()
+                    .context("Color must be a number from 0 to 9")?;
+                ensure!(
+                    usize::from(color) < crate::palette::EVENT_COLORS.len(),
+                    "Color must be a number from 0 to 9"
+                );
                 let facts = Event {
                     title: value(0).into(),
                     date,
                     start,
                     end,
                     task: task.clone(),
-                    color: Uuid::new_v4().as_bytes()[0] % 8,
+                    color,
                     rrule,
-                    timezone,
+                    repeat_end,
                     skips: Vec::new(),
                     overrides: Default::default(),
                     extra: Default::default(),

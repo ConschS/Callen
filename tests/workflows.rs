@@ -40,12 +40,35 @@ fn event(title: &str, start: u16, end: u16) -> Document<Event> {
             task: None,
             color: 2,
             rrule: None,
-            timezone: None,
+            repeat_end: None,
             skips: Vec::new(),
             overrides: Default::default(),
             extra: Default::default(),
         },
         body: "\nKeep **my notes**.\n\n".into(),
+    }
+}
+
+// Independent rendering expectation: base colors and indices are unchanged;
+// sufficiently wide blocks receive vertical cuts with a subtle tonal wash.
+fn event_column_color(
+    color: ratatui::style::Color,
+    x: u16,
+    left: u16,
+    right: u16,
+) -> ratatui::style::Color {
+    use ratatui::style::Color;
+    if right - left < 3 || !(left..right).contains(&x) {
+        return color;
+    }
+    let delta = [6, 3, 0, -3, -6][usize::from(x - left) * 4 / usize::from(right - left - 1)];
+    match color {
+        Color::Rgb(r, g, b) => Color::Rgb(
+            r.saturating_add_signed(delta),
+            g.saturating_add_signed(delta),
+            b.saturating_add_signed(delta),
+        ),
+        other => other,
     }
 }
 
@@ -72,11 +95,10 @@ fn carry_allocate_shorten_delete_and_undo() {
     character(&mut app, 'A');
     assert_eq!(app.screen, Screen::Calendar);
     assert!(app.carried_task.is_some());
-    character(&mut app, 'a');
-    for _ in 0..3 {
-        character(&mut app, 'l');
+    character(&mut app, ' '); // Resize the carried two-hour block to one hour.
+    for _ in 0..4 {
+        character(&mut app, 'h');
     }
-    press(&mut app, KeyCode::Enter);
     press(&mut app, KeyCode::Enter);
     assert!(matches!(app.mode, Mode::Browse));
     assert!(app.carried_task.is_none());
@@ -439,7 +461,7 @@ fn task_boundary_jumps_scroll_and_cancel_or_reset_the_g_prefix() {
             .iter()
             .map(|cell| cell.symbol())
             .collect();
-        assert!(text.contains("Task 11") && text.contains("6–12 of 12"));
+        assert!(text.contains("Task 11") && text.contains("1–12 of 12"));
         character(&mut app, 'g');
         assert_eq!(app.task_index, 11);
         assert!(app.task_jump_pending() && matches!(app.mode, Mode::Browse));
@@ -454,7 +476,7 @@ fn task_boundary_jumps_scroll_and_cancel_or_reset_the_g_prefix() {
             .iter()
             .map(|cell| cell.symbol())
             .collect();
-        assert!(text.contains("Task 00") && text.contains("1–7 of 12"));
+        assert!(text.contains("Task 00") && text.contains("1–12 of 12"));
     }
     character(&mut app, 'G');
     character(&mut app, 'g');
@@ -496,6 +518,7 @@ fn boundary_bindings_handle_empty_tasks_and_remain_literal_in_forms() {
     }
     assert!(matches!(&app.mode, Mode::Form(form) if form.fields[0].value == "0$ggG"));
     assert!(!app.task_jump_pending());
+    press(&mut app, KeyCode::Esc);
     press(&mut app, KeyCode::Esc);
     character(&mut app, 't');
     character(&mut app, 'G');
@@ -868,6 +891,7 @@ fn failed_w_and_zz_keep_the_app_open_and_do_not_overwrite_external_edits() {
     assert!(matches!(&app.mode, Mode::Form(form) if form.error.is_some()));
     assert_eq!(fs::read(&path).unwrap(), original);
     press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Esc);
     character(&mut app, 'Z');
     assert!(
         app.handle(KeyEvent::new(KeyCode::Char('Z'), KeyModifiers::NONE))
@@ -937,11 +961,13 @@ fn invalid_and_cancelled_commands_leave_settings_unchanged() {
         assert_eq!(app.config.editor.as_deref(), Some("nvim"));
         assert_eq!(fs::read_to_string(&path).unwrap(), saved);
         press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Esc);
     }
     character(&mut app, ':');
     for key in "set editor emacs".chars() {
         character(&mut app, key);
     }
+    press(&mut app, KeyCode::Esc);
     press(&mut app, KeyCode::Esc);
     assert_eq!(fs::read_to_string(&path).unwrap(), saved);
     fs::write(&path, "start_hour: invalid\n").unwrap();
@@ -1322,6 +1348,11 @@ fn invalid_forms_do_not_write_and_escape_discards() {
     assert!(app.store.events.is_empty());
     character(&mut app, '日');
     press(&mut app, KeyCode::Esc);
+    assert!(
+        matches!(&app.mode, Mode::Form(form) if form.editor.mode == callen::text_input::EditMode::Normal)
+    );
+    press(&mut app, KeyCode::Esc);
+    assert!(matches!(app.mode, Mode::Browse));
     assert!(app.store.events.is_empty());
     let mut form = Form::event(date(), Time(1410), None);
     form.fields[0].value = "Late event".into();
@@ -1341,7 +1372,8 @@ fn carrying_survives_cancelled_form_until_escape() {
     add_task(&mut app);
     press(&mut app, KeyCode::Tab);
     character(&mut app, 'A');
-    character(&mut app, 'a');
+    character(&mut app, 'o'); // Details are optional during the placement preview.
+    press(&mut app, KeyCode::Esc);
     press(&mut app, KeyCode::Esc);
     assert!(app.carried_task.is_some());
     press(&mut app, KeyCode::Esc);
@@ -1372,13 +1404,13 @@ fn navigation_pans_time_and_crosses_weeks() {
 }
 
 #[test]
-fn incomplete_recurrence_is_rejected_without_changing_files() {
+fn unsupported_recurrence_alias_is_rejected_without_changing_files() {
     let (dir, mut app) = app();
     let mut document = event("Series", 420, 480);
     document
         .facts
         .extra
-        .insert("rrule".into(), "FREQ=WEEKLY".into());
+        .insert("recurrence".into(), "FREQ=WEEKLY".into());
     let path = dir.path().join("events/series.md");
     let raw = document.encode().unwrap();
     fs::write(&path, &raw).unwrap();
@@ -1481,8 +1513,8 @@ fn cursor_fills_whole_cell_after_movement_pan_and_resize() {
             let column = (app.time.0 - app.view_start) / app.config.slot_minutes;
             assert_eq!(left, 11 + column * 2);
             assert_eq!(right, left + 1);
-            assert_eq!(top, 5 + day * (height - 6) / 7);
-            assert_eq!(bottom, 4 + (day + 1) * (height - 6) / 7);
+            assert_eq!(top, 5 + day * ((height - 6) / 7));
+            assert_eq!(bottom, 4 + (day + 1) * ((height - 6) / 7));
             assert_eq!(
                 highlighted.len(),
                 usize::from((right - left + 1) * (bottom - top + 1))
@@ -1528,7 +1560,7 @@ fn grid_crossings_preserve_distinct_hour_and_quarter_hour_brightness() {
             let buffer = terminal.backend().buffer();
             let right = 11 + app.visible_slots * 2;
             for day in 0..=7 {
-                let y = 4 + day * 22 / 7;
+                let y = 4 + day * 3;
                 for x in 11..right {
                     assert!(buffer[(x, y)].modifier.contains(Modifier::UNDERLINED));
                     assert_eq!(buffer[(x, y)].underline_color, Color::Indexed(243));
@@ -1537,7 +1569,7 @@ fn grid_crossings_preserve_distinct_hour_and_quarter_hour_brightness() {
             for column in 1..app.visible_slots {
                 let x = 11 + column * 2;
                 let hour = (start + column * step).is_multiple_of(60);
-                for y in 5..=26 {
+                for y in 5..=25 {
                     let cell = &buffer[(x, y)];
                     assert_eq!(
                         cell.fg,
@@ -1576,8 +1608,8 @@ fn event_and_cursor_fill_the_same_cells_without_covering_day_rules() {
                 assert_eq!(
                     cursor[(x, y)].bg == Color::Indexed(237)
                         || cursor[(x, y)].fg == Color::Indexed(237),
-                    events[(x, y)].bg == Color::Rgb(152, 151, 26)
-                        || events[(x, y)].fg == Color::Rgb(152, 151, 26),
+                    events[(x, y)].bg == Color::Rgb(178, 59, 43)
+                        || events[(x, y)].fg == Color::Rgb(178, 59, 43),
                     "event and cursor bounds differ at ({x}, {y})"
                 );
                 if cursor[(x, y)].underline_color == Color::Indexed(243) {
@@ -1592,8 +1624,8 @@ fn event_and_cursor_fill_the_same_cells_without_covering_day_rules() {
                     || cursor[(x, y)].fg == Color::Indexed(237)
                 {
                     assert!(
-                        events[(x + 2, y)].bg == Color::Rgb(69, 133, 136)
-                            || events[(x + 2, y)].fg == Color::Rgb(69, 133, 136)
+                        events[(x + 2, y)].bg == Color::Rgb(163, 90, 73)
+                            || events[(x + 2, y)].fg == Color::Rgb(163, 90, 73)
                     );
                 }
             }
@@ -1626,7 +1658,10 @@ fn task_view_keeps_half_width_titles_and_selected_rows_visible() {
         terminal.draw(|frame| ui::draw(frame, &app)).unwrap();
         let buffer = terminal.backend().buffer();
         let midpoint = 1 + (width - 3) / 2;
-        for y in 5..height - 1 {
+        let row_height = ((height - 4) / 12).min(2);
+        let slots = (height - 4) / row_height;
+        let grid_bottom = 3 + slots * row_height;
+        for y in 3..grid_bottom {
             assert_eq!(buffer[(midpoint, y)].symbol(), "▏");
             for x in midpoint..width {
                 assert_ne!(
@@ -1636,11 +1671,12 @@ fn task_view_keeps_half_width_titles_and_selected_rows_visible() {
                 );
             }
         }
-        let selected_y = 5 + 6 * (height - 6) / 7;
-        // Text is vertically centered, while selection always starts at this row.
+        let row_start = |index: u16| 3 + index * row_height;
+        let selected_y = row_start(11);
+        // Selection fills the same uniform row bounds as the table rules.
         let all_text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
         assert!(all_text.contains("Task 11"));
-        assert!(all_text.contains("6–12 of 12"));
+        assert!(all_text.contains("1–12 of 12"));
         if width == 44 {
             assert!(
                 all_text.contains("1h30m"),
@@ -1654,12 +1690,11 @@ fn task_view_keeps_half_width_titles_and_selected_rows_visible() {
             app.task_index = index;
             terminal.draw(|frame| ui::draw(frame, &app)).unwrap();
             let buffer = terminal.backend().buffer();
-            let row = index.min(6) as u16;
-            let selected_top = 5 + row * (height - 6) / 7;
-            let selected_bottom = 4 + (row + 1) * (height - 6) / 7;
-            for y in 4..height - 1 {
+            let selected_y = row_start(index as u16);
+            let selected_bottom = row_start(index as u16 + 1) - 1;
+            for y in 3..height - 1 {
                 for x in 1..width - 2 {
-                    let expected = if (selected_top..=selected_bottom).contains(&y) {
+                    let expected = if (selected_y..=selected_bottom).contains(&y) {
                         Color::Indexed(237)
                     } else {
                         Color::Reset
@@ -1678,7 +1713,7 @@ fn task_view_keeps_half_width_titles_and_selected_rows_visible() {
                         .modifier
                         .contains(ratatui::style::Modifier::UNDERLINED)
                 );
-                assert_eq!(bottom.underline_color, Color::Indexed(243));
+                assert_eq!(bottom.underline_color, Color::Indexed(238));
             }
             assert_eq!(buffer[(midpoint, selected_bottom)].symbol(), "▏");
             assert_eq!(buffer[(midpoint, selected_bottom)].fg, Color::Indexed(238));
@@ -1708,6 +1743,65 @@ fn t_toggles_task_view_and_uppercase_t_goes_to_today() {
 }
 
 #[test]
+fn new_events_default_to_color_two() {
+    use callen::form::Submission;
+    let (_dir, mut app) = app();
+    character(&mut app, 'a');
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(&app.mode, Mode::Form(form) if form.fields[7].value == "2"));
+    character(&mut app, 'R');
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.store.events[0].facts().color, 2);
+    app.store.save().unwrap();
+    let saved = Store::open(app.store.root.clone()).unwrap();
+    assert_eq!(saved.events[0].facts().color, 2);
+
+    let mut form = Form::event(date(), Time(420), None);
+    form.fields[0].value = "Palette check".into();
+    let Submission::Event(doc) = form.submit().unwrap() else {
+        panic!("expected an event");
+    };
+    assert_eq!(doc.facts.color, 2);
+}
+
+#[test]
+fn event_palette_uses_warm_earth_tones_without_rewriting_colour_indices() {
+    use ratatui::style::Color;
+    let palette = [
+        Color::Rgb(157, 96, 54),
+        Color::Rgb(105, 80, 59),
+        Color::Rgb(178, 59, 43),
+        Color::Rgb(163, 90, 73),
+        Color::Rgb(33, 26, 20),
+        Color::Rgb(164, 77, 34),
+        Color::Rgb(67, 56, 44),
+        Color::Rgb(135, 49, 40),
+        Color::Rgb(128, 96, 39),
+        Color::Rgb(107, 57, 44),
+    ];
+    for index in (0..10).chain([10, 255]) {
+        let (_dir, mut app) = app();
+        let mut doc = event("Earth", 420, 480);
+        doc.facts.color = index;
+        app.store.create_event(doc).unwrap();
+        let path = app.store.events[0].path.clone();
+        let original = app.store.raw(&path).unwrap();
+        character(&mut app, 'k');
+        app.fit_width(100);
+        let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
+        terminal.draw(|frame| ui::draw(frame, &app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(
+            buffer[(15, 9)].bg,
+            palette[usize::from(index) % palette.len()]
+        );
+        assert_eq!(buffer[(15, 9)].fg, Color::Reset);
+        assert_eq!(app.store.events[0].facts().color, index);
+        assert_eq!(app.store.raw(&path).unwrap(), original);
+    }
+}
+
+#[test]
 fn events_fill_their_cells_without_padding_or_reversed_colors() {
     use ratatui::style::{Color, Modifier};
     let (_dir, mut app) = app();
@@ -1719,10 +1813,13 @@ fn events_fill_their_cells_without_padding_or_reversed_colors() {
         terminal.draw(|frame| ui::draw(frame, &app)).unwrap();
         let buffer = terminal.backend().buffer();
         let top = 5 + (height - 6) / 7;
-        let bottom = 4 + 2 * (height - 6) / 7;
+        let bottom = 4 + 2 * ((height - 6) / 7);
         for y in top..=bottom {
             for x in 11..19 {
-                assert_eq!(buffer[(x, y)].bg, Color::Rgb(152, 151, 26));
+                assert_eq!(
+                    buffer[(x, y)].bg,
+                    event_column_color(Color::Rgb(178, 59, 43), x, 11, 19)
+                );
                 assert!(!buffer[(x, y)].modifier.contains(Modifier::REVERSED));
                 assert!(!matches!(buffer[(x, y)].symbol(), "▇" | "▃"));
             }
@@ -1753,7 +1850,7 @@ fn cursor_preserves_the_event_title_and_neighboring_backgrounds() {
             terminal.draw(|frame| ui::draw(frame, &app)).unwrap();
             let buffer = terminal.backend().buffer();
             let top = 5 + (height - 6) / 7;
-            let bottom = 4 + 2 * (height - 6) / 7;
+            let bottom = 4 + 2 * ((height - 6) / 7);
             let title_y = top + (bottom - top) / 2;
             let title: String = (12..21).map(|x| buffer[(x, title_y)].symbol()).collect();
             assert_eq!(title, "Prototype");
@@ -1762,7 +1859,7 @@ fn cursor_preserves_the_event_title_and_neighboring_backgrounds() {
                     let expected = if (x - 11) / 2 == column {
                         Color::Indexed(237)
                     } else {
-                        Color::Rgb(152, 151, 26)
+                        event_column_color(Color::Rgb(178, 59, 43), x, 11, 27)
                     };
                     assert_eq!(buffer[(x, y)].bg, expected);
                     assert!(!buffer[(x, y)].modifier.contains(Modifier::REVERSED));
@@ -1809,7 +1906,7 @@ fn event_titles_wrap_and_center_with_resize_without_changing_cursor_or_grid_boun
             app.time = Time(420);
             app.fit_width(width);
             let top = 5 + (height - 6) / 7;
-            let bottom = 4 + 2 * (height - 6) / 7;
+            let bottom = 4 + 2 * ((height - 6) / 7);
             let row_height = bottom - top + 1;
             for (start, end, full_lines) in [
                 (420, 465, vec!["eat", "break", "fast"]),
@@ -1851,7 +1948,7 @@ fn event_titles_wrap_and_center_with_resize_without_changing_cursor_or_grid_boun
                                 if (cursor_left..cursor_left + 2).contains(&x) {
                                     Color::Indexed(237)
                                 } else {
-                                    Color::Rgb(152, 151, 26)
+                                    event_column_color(Color::Rgb(178, 59, 43), x, left, right)
                                 }
                             );
                         }
@@ -1889,7 +1986,7 @@ fn narrow_event_titles_keep_unicode_clusters_and_mark_only_overflow() {
         let mut terminal = Terminal::new(TestBackend::new(100, height)).unwrap();
         terminal.draw(|frame| ui::draw(frame, &app)).unwrap();
         let top = 5 + (height - 6) / 7;
-        let bottom = 4 + 2 * (height - 6) / 7;
+        let bottom = 4 + 2 * ((height - 6) / 7);
         let rows = rendered_title_rows(
             terminal.backend().buffer(),
             Rect::new(12, top, duration / 15 * 2 - 1, bottom - top + 1),
@@ -1917,9 +2014,9 @@ fn overlapping_events_do_not_clear_neighboring_backgrounds() {
     for y in 8..=10 {
         for x in 11..27 {
             let expected = if (15..23).contains(&x) {
-                Color::Rgb(177, 98, 134)
+                Color::Rgb(255, 255, 255)
             } else {
-                Color::Rgb(152, 151, 26)
+                event_column_color(Color::Rgb(178, 59, 43), x, 11, 27)
             };
             assert_eq!(buffer[(x, y)].bg, expected);
         }
@@ -1953,7 +2050,7 @@ fn calendar_stays_one_week_and_uses_terminal_height_after_resizing() {
             .collect::<Vec<_>>();
         assert_eq!(labels, ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]);
         assert_eq!(
-            terminal.backend().buffer()[(11, height - 2)].underline_color,
+            terminal.backend().buffer()[(11, 4 + ((height - 6) / 7) * 7)].underline_color,
             ratatui::style::Color::Indexed(243)
         );
     }
@@ -2003,6 +2100,9 @@ fn exact_hover_times_remain_visible_while_searching_or_carrying() {
         if carrying {
             press(&mut app, KeyCode::Tab);
             character(&mut app, 'A');
+            character(&mut app, 'o');
+            press(&mut app, KeyCode::Esc);
+            press(&mut app, KeyCode::Esc); // Cancel details, retaining carrying in Browse.
         }
         character(&mut app, '/');
         for key in "Odd".chars() {
@@ -2074,7 +2174,10 @@ fn off_grid_edges_use_partial_slots_and_clip_at_the_view_edges() {
         // 09:05 starts partway through its slot; 10:05 ends partway through.
         assert_eq!(buffer[(27, y)].symbol(), "▐");
         assert_eq!(buffer[(35, y)].symbol(), "▌");
-        assert_eq!(buffer[(35, y)].fg, Color::Rgb(152, 151, 26));
+        assert_eq!(
+            buffer[(35, y)].fg,
+            event_column_color(Color::Rgb(178, 59, 43), 35, 27, 36)
+        );
         assert_eq!(buffer[(36, y)].bg, Color::Reset);
         for x in [27, 35] {
             assert!(!buffer[(x, y)].modifier.contains(Modifier::REVERSED));
@@ -2096,7 +2199,7 @@ fn off_grid_edges_use_partial_slots_and_clip_at_the_view_edges() {
         let mut terminal = Terminal::new(TestBackend::new(44, 20)).unwrap();
         terminal.draw(|frame| ui::draw(frame, &app)).unwrap();
         assert!(terminal.backend().buffer().content.iter().any(|cell| {
-            cell.fg == Color::Rgb(152, 151, 26) || cell.bg == Color::Rgb(152, 151, 26)
+            cell.fg == Color::Rgb(178, 59, 43) || cell.bg == Color::Rgb(178, 59, 43)
         }));
     }
 }
@@ -2194,13 +2297,13 @@ fn new_event_sizes_in_quarter_hours_before_writing() {
     assert!(matches!(
         app.mode,
         Mode::Place {
-            start: Time(1425),
+            start: Time(1410),
             end: Time(1440)
         }
     ));
     press(&mut app, KeyCode::Esc);
     assert!(app.store.events.is_empty());
-    assert_eq!(app.time, Time(1425));
+    assert_eq!(app.time, Time(1410));
 }
 
 #[test]
@@ -2238,6 +2341,7 @@ fn go_to_date_shows_containing_week_and_rejects_invalid_input() {
     press(&mut app, KeyCode::Enter);
     assert!(matches!(&app.mode, Mode::Form(form) if form.error.is_some()));
     assert_eq!(app.date, target + Days::new(1));
+    press(&mut app, KeyCode::Esc);
     press(&mut app, KeyCode::Esc);
     character(&mut app, 'g');
     for key in "2028-02-29".chars() {
@@ -2350,6 +2454,8 @@ fn title_search_jumps_cycles_wraps_and_finds_overlapping_matches() {
     assert!(matches!(&app.mode, Mode::Form(form) if form.error.is_some()));
     assert_eq!(app.search_query(), Some("review"));
     press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.search_query(), Some("review"));
     press(&mut app, KeyCode::Esc);
     assert!(app.search_query().is_none());
 }

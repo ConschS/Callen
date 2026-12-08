@@ -1,9 +1,13 @@
 pub mod app;
+pub mod calendar;
+pub mod clipboard;
 pub mod config;
 pub mod demo;
 pub mod form;
 pub mod model;
+mod palette;
 pub mod recurrence;
 pub mod storage;
 pub mod tasks;
+pub mod text_input;
 pub mod ui;

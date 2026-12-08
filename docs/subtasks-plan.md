@@ -5,12 +5,14 @@ This records the hierarchy, budgeting, completion and interaction decisions.
 
 ## Purpose
 
-Break a large undertaking into estimable steps, schedule those steps, and see
-the resulting project budget. A project can contain steps or smaller groups of
-steps. Containment does not imply an execution dependency.
+Break a large undertaking into measurable chunks with verifiable outcomes,
+estimate and schedule those steps, and see the resulting project budget.
+A project can contain steps or smaller groups of steps. Containment does not
+imply an execution dependency.
 
 Each work task has an estimate and an explicit or inherited deadline. Each
-calendar event links directly to one work task.
+calendar event links directly to one work task. The estimate is a guess about
+time needed to achieve the outcome, not the definition of completion.
 
 ## Model
 
@@ -48,7 +50,12 @@ estimated at 3h with no blocks has 3h unblocked. The parent shows a 5h estimate
 and 3h unblocked.
 
 Scheduled time remains distinct from completion. A fully allocated task can
-still be unfinished.
+still be unfinished because its outcome has not yet been achieved. Users can
+revise that same task's estimate and allocate additional blocks until it is done.
+For example, a two-hour draft block produces only an introduction. Keeping the
+block and raising the estimate from two to three hours exposes one more hour
+to schedule; it does not change the outcome required for completion. See the
+[recovery walkthrough](vision.md#recovery-the-outcome-is-not-there-yet).
 
 ## Completion
 
@@ -103,17 +110,22 @@ still requires updating links; automatic Obsidian rename tracking is separate.
 Keep the existing table and four columns. Use indentation and a small disclosure
 marker in the title column; show calculated totals on group rows. Roots and
 siblings sort by effective deadline, with children kept beneath their parent.
-Retain seven rows initially, scrolling through the visible tree.
+Fill the available height with uniform rows, each two terminal lines tall (one
+on short terminals), with whole-row selection. Only a leftover line stays below
+the table; longer trees scroll.
+Groups start collapsed; expansion is session-only.
 
 Task-view bindings:
 
 - `j/k`: previous/next visible row; `gg/G`: first/last visible row.
-- `l`: expand a group, or enter its first child if already open.
+- `l`/`L`: toggle a group open/closed without moving selection; `j` enters revealed children.
 - `h`: collapse a group, or go to the parent.
 - `a`: create a root task or group using a type choice in the form.
 - `s`: add a child to the hovered group. The form can create a step or subgroup.
-- `A`: carry a work task to the calendar, using the existing workflow. On a
-  group, expand it and explain that a step must be selected.
+- `A`: open week view with the work task's named remaining-time block already
+  visible. Move with `h/j/k/l`, toggle resizing with Space, and place with Enter
+  or `a`. `o` opens optional details. On a group, expand it and explain that a
+  step must be selected.
 - `o`: edit the selected record, including its parent relationship.
 - `x` toggles completion on a work task;
   `:set show-completed true/false` controls visibility.
@@ -130,9 +142,11 @@ its filename and linked events remain intact. Avoid silently converting a
 scheduled work task into a group. A later explicit split operation could
 redistribute its estimate and events with one grouped undo.
 
-`d` continues to delete a work task while preserving all linked events. Prevent
-deleting a nonempty group until its children are reparented or removed; do not
-introduce implicit recursive deletion. Undo restores the prior record exactly.
+`d`/`D` deletes a work task or a whole project subtree while preserving all linked
+events. Include nested groups and hidden completed tasks. Validate the whole
+multi-file change before staging it, and restore every prior record exactly
+with a single undo. Changes remain in memory until explicit save. The external
+editor's single-file deletion still rejects a nonempty group.
 
 Reject self-links, cycles, invalid parent paths, and an existing work task used
 as a parent. A missing parent leaves its children visible at the root
@@ -156,6 +170,6 @@ and explicit deadlines; recurring allocations; missing parents and cycles;
 duplicate titles; reparenting without event relinking; collapsed-tree search;
 completion/deletion and undo; save/discard/restart; and terminal resizing.
 
-Dependencies between steps, automatic scheduling, multiple parents, bulk
-subtree actions and automatic splitting of existing scheduled tasks can follow
+Dependencies between steps, automatic scheduling, multiple parents, additional
+bulk subtree actions and automatic splitting of existing scheduled tasks can follow
 after this initial workflow works well.

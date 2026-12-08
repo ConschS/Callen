@@ -104,10 +104,16 @@ pub struct Event {
     pub task: Option<String>,
     #[serde(default)]
     pub color: u8,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Readable repeat input; legacy `rrule` headers remain accepted.
+    #[serde(
+        default,
+        rename = "repeat",
+        alias = "rrule",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub rrule: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timezone: Option<String>,
+    pub repeat_end: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skips: Vec<NaiveDate>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -128,6 +134,7 @@ impl Event {
             "rrule",
             "recurrence",
             "repeat",
+            "repeat_end",
             "skip",
             "skips",
             "exdate",
@@ -139,15 +146,16 @@ impl Event {
         ] {
             ensure!(
                 !self.extra.contains_key(key),
-                "Use rrule, timezone, skips, and overrides for recurrence; unsupported metadata: {key}"
+                "Use repeat (e.g. weekly), repeat_end, skips, and overrides for recurrence; unsupported metadata: {key}"
             );
         }
-        if self.rrule.is_some() {
+        if self.is_recurring() {
             crate::recurrence::Schedule::new(self)?;
         } else {
+            crate::recurrence::event_rule(self)?;
             ensure!(
-                self.timezone.is_none() && self.skips.is_empty() && self.overrides.is_empty(),
-                "timezone, skips, and overrides require a recurrence rule"
+                self.skips.is_empty() && self.overrides.is_empty(),
+                "skips and overrides require a recurrence rule"
             );
         }
         if let Some(link) = &self.task {
@@ -160,6 +168,12 @@ impl Event {
         Ok(())
     }
 
+    pub fn is_recurring(&self) -> bool {
+        self.rrule
+            .as_deref()
+            .is_some_and(|rule| !crate::recurrence::is_once(rule))
+    }
+
     pub fn duration(&self) -> u32 {
         u32::from(self.end.0 - self.start.0)
     }
@@ -169,7 +183,7 @@ impl Event {
             .get(&source_date)
             .cloned()
             .unwrap_or(EventOverride {
-                date: if self.rrule.is_some() {
+                date: if self.is_recurring() {
                     source_date
                 } else {
                     self.date
@@ -181,7 +195,7 @@ impl Event {
 
     pub fn set_span(&mut self, source_date: NaiveDate, span: EventOverride) -> Result<()> {
         span.validate()?;
-        if self.rrule.is_some() {
+        if self.is_recurring() {
             if span
                 == (EventOverride {
                     date: source_date,

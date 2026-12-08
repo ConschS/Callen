@@ -30,7 +30,7 @@ def main():
             assert "deadline:" not in task.read_text(), "child did not inherit its deadline"
             assert "minutes: 120" in task.read_text()
             original_task = task.read_bytes()
-            terminal.send(b"Aaa\r:w\r")
+            terminal.send(b"A\r:w\r")
             terminal.wait_for(lambda: event.exists(), "scheduling selected subtask")
             assert "task: ../tasks/Write.md" in event.read_text()
             original_event = event.read_bytes()
@@ -56,19 +56,34 @@ def main():
         saved = {path: path.read_bytes() for path in [group, task, event, root / "config.yaml"]}
         terminal = Terminal(binary, root)
         try:
-            terminal.send(b"tGx:set show-completed false\r")
+            terminal.send(b"tlGx:set show-completed false\r")
             terminal.quit(b"ZQ")
         finally:
             terminal.close()
         assert all(path.read_bytes() == content for path, content in saved.items()), "ZQ saved pending task changes"
         terminal = Terminal(binary, root)
         try:
-            terminal.send(b"tGx")
+            terminal.send(b"tlGx")
             terminal.quit()
         finally:
             terminal.close()
         assert "completed:" not in task.read_text(), "ZZ did not save reopening"
         assert event.read_bytes() == original_event
+        original_group = group.read_bytes()
+        original_task = task.read_bytes()
+        terminal = Terminal(binary, root)
+        try:
+            # Startup is collapsed: a single D removes the whole project.
+            terminal.send(b"tD:w\r")
+            terminal.wait_for(lambda: not group.exists() and not task.exists(), "recursive project deletion")
+            assert event.read_bytes() == original_event
+            terminal.send(b"u:w\r")
+            terminal.wait_for(lambda: group.exists() and task.exists(), "single subtree undo")
+            assert group.read_bytes() == original_group
+            assert task.read_bytes() == original_task
+            terminal.quit()
+        finally:
+            terminal.close()
     print("PTY subtasks passed: group/child creation, inherited deadline, direct scheduling, completion/reopen, exact undo, save/discard, restart, tree navigation, resize, terminal restoration")
 
 

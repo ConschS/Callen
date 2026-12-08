@@ -10,7 +10,6 @@ pub struct Config {
     pub end_hour: u16,
     pub slot_minutes: u16,
     pub editor: Option<String>,
-    pub timezone: String,
     pub show_completed: bool,
 }
 
@@ -22,11 +21,6 @@ impl Default for Config {
             slot_minutes: 15,
             editor: None,
             show_completed: false,
-            timezone: env::var("TZ")
-                .ok()
-                .filter(|zone| zone.parse::<chrono_tz::Tz>().is_ok())
-                .or_else(|| iana_time_zone::get_timezone().ok())
-                .unwrap_or_else(|| "UTC".into()),
         }
     }
 }
@@ -43,15 +37,18 @@ impl Config {
     }
 
     pub fn parse(text: &str) -> Result<Self> {
-        let config: Self = serde_yaml_ng::from_str(text).context("Invalid config.yaml")?;
+        let mut value: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(text).context("Invalid config.yaml")?;
+        // Ignore the removed setting so existing installations still start.
+        if let Some(mapping) = value.as_mapping_mut() {
+            mapping.remove(serde_yaml_ng::Value::String("timezone".into()));
+        }
+        let config: Self = serde_yaml_ng::from_value(value).context("Invalid config.yaml")?;
         config.validate()?;
         Ok(config)
     }
 
     pub fn validate(&self) -> Result<()> {
-        self.timezone.parse::<chrono_tz::Tz>().map_err(|_| {
-            anyhow::anyhow!("config timezone must be an IANA name, such as America/Vancouver")
-        })?;
         ensure!(
             self.start_hour < self.end_hour && self.end_hour <= 24,
             "Visible hours must satisfy 0 <= start_hour < end_hour <= 24"

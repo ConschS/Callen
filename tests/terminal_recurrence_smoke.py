@@ -10,7 +10,7 @@ from terminal_smoke import Terminal
 
 
 def root_schedule(raw):
-    fields = ("date: ", "start: ", "end: ", "rrule: ", "timezone: ")
+    fields = ("date: ", "start: ", "end: ", "repeat: ", "repeat_end: ", "rrule: ")
     return tuple(line for line in raw.decode().splitlines() if line.startswith(fields))
 
 
@@ -18,7 +18,6 @@ def main():
     binary = (Path(__file__).resolve().parents[1] / "target/debug/callen").resolve()
     with tempfile.TemporaryDirectory(prefix="callen-recurrence-") as temporary:
         root = Path(temporary)
-        (root / "config.yaml").write_text("timezone: UTC\n")
         terminal = Terminal(binary, root)
         try:
             terminal.send(b"aaRoutine\t\t\t\t\tweekly\t3 times\r")
@@ -28,8 +27,10 @@ def main():
             event = next((root / "events").glob("*.md"))
             assert event.name == "Routine.md", "series filename did not use its title"
             original = event.read_bytes()
-            assert "rrule: FREQ=WEEKLY;INTERVAL=1;COUNT=3" in original.decode()
-            assert "timezone: UTC" in original.decode()
+            assert "repeat: weekly" in original.decode()
+            assert "repeat_end: 3 times" in original.decode()
+            assert "FREQ=" not in original.decode()
+            assert "timezone:" not in original.decode()
             first = datetime.date.fromisoformat(next(line[6:] for line in original.decode().splitlines() if line.startswith("date: ")))
             terminal.send(b"]mljm")
             assert event.read_bytes() == original, "move wrote before :w"

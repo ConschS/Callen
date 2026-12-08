@@ -57,7 +57,10 @@ class Terminal:
     def resize(self, width, height):
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
         os.kill(self.pid, signal.SIGWINCH)
-        self.read(0.15)
+        # A single read may return old output immediately, leaving the resize
+        # redraw in flight when the next resize or key sequence is sent.
+        # Drain it just as send() drains ordinary interactive redraws.
+        self.send(b"")
 
     def quit(self, keys=b"ZZ"):
         self.send(keys)
@@ -88,6 +91,7 @@ def main():
         editor = root / "editor.py"
         editor.write_text(
             "import pathlib, sys\n"
+            "sys.stdout.write('\\x1b[6 q'); sys.stdout.flush()\n"
             "path = pathlib.Path(sys.argv[1])\n"
             "text = path.read_text()\n"
             "assert 'task: Terminal task' in text\n"
@@ -99,7 +103,7 @@ def main():
         try:
             terminal.send(b"taTerminal task\t\t\x151h 30m\r")
             assert not list((root / "tasks").glob("*.md")), "task saved before :w"
-            terminal.send(b"Aallla\r")
+            terminal.send(b"A hha\r")
             assert not list((root / "events").glob("*.md")), "event saved before :w"
             terminal.send(b":w\r")
             terminal.wait_for(lambda: len(list((root / "tasks").glob("*.md"))) == 1, "task save")
@@ -132,8 +136,14 @@ def main():
             terminal.wait_for(lambda: event.read_bytes() == original, "byte-exact stretch undo")
             terminal.send(f":set editor {sys.executable} {editor}\r".encode())
             assert not (root / "config.yaml").exists(), "editor setting saved before :w"
+            before_editor = len(terminal.output)
             terminal.send(b"lo")
             terminal.wait_for(lambda: editor.with_suffix('.done').exists(), "external editor completion")
+            terminal.wait_for(
+                lambda: terminal.output[before_editor:].rfind(b"\x1b[0 q")
+                > terminal.output[before_editor:].rfind(b"\x1b[6 q") >= 0,
+                "cursor shape restored after external editor",
+            )
             assert event.read_bytes() == original, "editor wrote the real record before :w"
             terminal.send(b":w\r")
             terminal.wait_for(lambda: (root / "config.yaml").is_file(), "saved editor command")
@@ -153,6 +163,13 @@ def main():
             terminal.wait_for(lambda: not event.exists(), "event deletion")
             terminal.send(b"u")
             assert not event.exists(), "deletion undo wrote before :w or ZZ"
+            terminal.send(b":w\r")
+            terminal.wait_for(lambda: event.exists(), "saved deletion undo")
+            terminal.send(b"\x12")
+            assert event.exists(), "redo wrote before :w"
+            terminal.send(b":w\r")
+            terminal.wait_for(lambda: not event.exists(), "Ctrl-R redoes deletion across save")
+            terminal.send(b"u")
             terminal.quit()
             assert event.exists() and event.read_bytes() == original, "ZZ did not save deletion undo"
         finally:
@@ -179,7 +196,7 @@ def main():
             terminal.close()
         assert all(path.read_bytes() == content for path, content in saved.items())
         assert len(list((root / "events").glob("*.md"))) == 1, "Ctrl-C saved a pending event"
-    print("PTY smoke passed: :w, ZZ, ZQ, QQ, pending edits, carry, b/e block edges, stretch, undo, editor, resize, search, persistence, terminal restoration")
+    print("PTY smoke passed: :w, ZZ, ZQ, QQ, pending edits, carry, b/e block edges, stretch, undo/redo, editor, resize, search, persistence, terminal restoration")
 
 
 if __name__ == "__main__":

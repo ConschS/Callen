@@ -18,17 +18,7 @@ fn date() -> NaiveDate {
 fn app() -> (tempfile::TempDir, App) {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path().into()).unwrap();
-    (
-        dir,
-        App::new(
-            store,
-            Config {
-                timezone: "UTC".into(),
-                ..Default::default()
-            },
-            date(),
-        ),
-    )
+    (dir, App::new(store, Config::default(), date()))
 }
 fn press(app: &mut App, key: char) {
     app.handle(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE))
@@ -63,6 +53,23 @@ fn add(app: &mut App, title: &str, kind: TaskKind, parent: Option<&str>, minutes
 }
 fn select(app: &mut App, title: &str) {
     app.screen = Screen::Tasks;
+    let forest = app.store.task_forest();
+    let mut ancestors = Vec::new();
+    let mut parent = forest.parents[index(app, title)];
+    while let Some(index) = parent {
+        ancestors.push(index);
+        parent = forest.parents[index];
+    }
+    for ancestor in ancestors.into_iter().rev() {
+        if app.task_collapsed(ancestor) {
+            app.task_index = app
+                .task_rows()
+                .iter()
+                .position(|row| row.index == ancestor)
+                .unwrap();
+            press(app, 'l');
+        }
+    }
     app.task_index = app
         .task_rows()
         .iter()
@@ -93,7 +100,7 @@ fn event(app: &mut App, task: &str, start: u16, end: u16, rule: Option<&str>) {
                 task: Some(link),
                 color: 2,
                 rrule: rule.map(str::to_owned),
-                timezone: rule.map(|_| "UTC".into()),
+                repeat_end: None,
                 skips: vec![],
                 overrides: Default::default(),
                 extra: Default::default(),
@@ -211,8 +218,14 @@ fn create_nested_groups_and_steps_with_forms_then_carry_only_a_step() {
     assert!(!dir.path().join("tasks/Write.md").exists());
     press(&mut app, 'A');
     assert_eq!(app.screen, Screen::Calendar);
-    press(&mut app, 'a');
-    enter(&mut app);
+    assert!(matches!(
+        app.mode,
+        Mode::Schedule {
+            start: Time(420),
+            end: Time(540),
+            sizing: false
+        }
+    ));
     enter(&mut app);
     assert_eq!(
         app.store.events[0].facts().task,
@@ -248,9 +261,14 @@ fn visible_tree_navigation_and_search_reveal_collapsed_ancestors() {
     assert_eq!(selected(&app), "Launch");
     press(&mut app, 'l');
     assert_eq!(selected(&app), "Launch");
+    assert_eq!(app.task_rows().len(), 3);
     press(&mut app, 'l');
+    assert_eq!(app.task_rows().len(), 2);
+    press(&mut app, 'l');
+    press(&mut app, 'j');
     assert_eq!(selected(&app), "Docs");
     press(&mut app, 'l');
+    press(&mut app, 'j');
     assert_eq!(selected(&app), "Write");
     press(&mut app, 'h');
     assert_eq!(selected(&app), "Docs");
@@ -351,7 +369,6 @@ fn hierarchy_rejects_cycles_invalid_kinds_and_group_event_links_without_mutation
     let mut doc = root.document.clone();
     doc.facts.completed = true;
     assert!(app.store.update_task(&root.path, doc).is_err());
-    assert!(app.store.delete(&root.path).is_err());
     assert!(
         app.store
             .editor_finished(&root.path, original.clone(), None)
@@ -614,7 +631,8 @@ fn task_tree_rendering_scrolls_and_keeps_long_nested_titles_inside_the_title_col
             60,
         );
     }
-    app.screen = Screen::Tasks;
+    select(&mut app, "Launch");
+    press(&mut app, 'l');
     for (width, height) in [(44, 20), (80, 28), (140, 45)] {
         press(&mut app, 'G');
         assert_eq!(app.task_index, 10);
@@ -623,7 +641,7 @@ fn task_tree_rendering_scrolls_and_keeps_long_nested_titles_inside_the_title_col
         let buffer = terminal.backend().buffer();
         let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
         assert!(text.contains("Step 09"));
-        assert!(text.contains("5–11 of 11"));
+        assert!(text.contains("1–11 of 11"));
         for y in 0..height {
             for x in width / 2 + 1..width {
                 assert_ne!(buffer[(x, y)].symbol(), "Z", "title escaped its column");

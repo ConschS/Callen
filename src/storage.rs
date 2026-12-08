@@ -1,4 +1,4 @@
-//! Markdown persistence and byte-exact session undo. Changes touch one file at a time.
+//! Markdown persistence and byte-exact session undo/redo, including grouped subtree changes.
 
 use std::{
     cell::RefCell,
@@ -88,11 +88,19 @@ struct Change {
     after: Option<String>,
 }
 
+struct UndoEntry {
+    changes: Vec<Change>,
+    /// Editor drafts may be invalid; history must be able to revisit them.
+    valid_before: bool,
+    valid_after: bool,
+}
+
 pub struct Store {
     pub root: PathBuf,
     pub events: Vec<Stored<Event>>,
     pub tasks: Vec<Stored<Task>>,
-    undo: Vec<Change>,
+    undo: Vec<UndoEntry>,
+    redo: Vec<UndoEntry>,
     pending: BTreeMap<PathBuf, Change>,
     revision: u64,
     allocation_cache: RefCell<BTreeMap<PathBuf, u32>>,
@@ -113,6 +121,7 @@ impl Store {
             events: vec![],
             tasks: vec![],
             undo: vec![],
+            redo: vec![],
             pending: BTreeMap::new(),
             revision: 0,
             allocation_cache: RefCell::new(BTreeMap::new()),
@@ -206,7 +215,21 @@ impl Store {
     }
 
     pub fn delete(&mut self, path: &Path) -> Result<()> {
-        self.check_task_deletion(path)?;
+        if let Some(index) = self.tasks.iter().position(|task| task.path == path) {
+            let forest = self.task_forest();
+            let mut pending = vec![index];
+            let mut changes = Vec::new();
+            while let Some(index) = pending.pop() {
+                pending.extend(&forest.children[index]);
+                let path = self.tasks[index].path.clone();
+                changes.push(Change {
+                    before: Some(self.known_raw(&path)?),
+                    path,
+                    after: None,
+                });
+            }
+            return self.apply_changes(changes);
+        }
         self.apply(Change {
             path: path.into(),
             before: Some(self.known_raw(path)?),
@@ -225,16 +248,31 @@ impl Store {
     }
 
     pub fn undo(&mut self) -> Result<bool> {
-        let Some(change) = self.undo.last() else {
+        let Some(entry) = self.undo.last() else {
             return Ok(false);
         };
-        let inverse = Change {
-            path: change.path.clone(),
-            before: change.after.clone(),
-            after: change.before.clone(),
+        let inverse: Vec<_> = entry
+            .changes
+            .iter()
+            .rev()
+            .map(|change| Change {
+                path: change.path.clone(),
+                before: change.after.clone(),
+                after: change.before.clone(),
+            })
+            .collect();
+        self.commit_with_validation(&inverse, !entry.valid_before)?;
+        self.redo.push(self.undo.pop().unwrap());
+        Ok(true)
+    }
+
+    pub fn redo(&mut self) -> Result<bool> {
+        let Some(entry) = self.redo.last() else {
+            return Ok(false);
         };
-        self.commit(&inverse)?;
-        self.undo.pop();
+        let changes = entry.changes.clone();
+        self.commit_with_validation(&changes, !entry.valid_after)?;
+        self.undo.push(self.redo.pop().unwrap());
         Ok(true)
     }
 
@@ -257,7 +295,7 @@ impl Store {
             .filter(|event| event.facts().task.as_ref() == Some(&link))
             .fold(0u32, |total, event| {
                 let facts = event.facts();
-                let minutes = if facts.rrule.is_some() {
+                let minutes = if facts.is_recurring() {
                     crate::recurrence::Schedule::new(facts)
                         .expect("loaded recurrence is validated")
                         .allocation(facts)
@@ -489,8 +527,14 @@ impl Store {
             Some(error) => Err(error),
             None => self.read_all(&pending),
         };
+        let valid_before = self.read_all(&self.pending).is_ok();
         self.pending = pending;
-        self.undo.push(change);
+        self.redo.clear();
+        self.undo.push(UndoEntry {
+            changes: vec![change],
+            valid_before,
+            valid_after: result.is_ok(),
+        });
         let (events, tasks) = result?;
         self.events = events;
         self.tasks = tasks;
@@ -554,8 +598,14 @@ impl Store {
         Ok(())
     }
 
+    /// Pending file differences, not undo history or unsubmitted form input.
+    pub fn has_unsaved_changes(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     pub fn clear_history(&mut self) {
         self.undo.clear();
+        self.redo.clear();
     }
 
     fn known_raw(&self, path: &Path) -> Result<String> {
@@ -579,23 +629,53 @@ impl Store {
     }
 
     fn apply(&mut self, change: Change) -> Result<()> {
-        self.commit(&change)?;
-        self.undo.push(change);
+        self.apply_changes(vec![change])
+    }
+
+    fn apply_changes(&mut self, changes: Vec<Change>) -> Result<()> {
+        let valid_before = self.read_all(&self.pending).is_ok();
+        self.commit_with_validation(&changes, false)?;
+        let changes: Vec<_> = changes
+            .into_iter()
+            .filter(|change| change.before != change.after)
+            .collect();
+        if changes.is_empty() {
+            return Ok(());
+        }
+        self.redo.clear();
+        self.undo.push(UndoEntry {
+            changes,
+            valid_before,
+            valid_after: true,
+        });
         Ok(())
     }
 
-    fn commit(&mut self, change: &Change) -> Result<()> {
-        let pending = self.overlay(change)?;
-        // Validate the entire resulting calendar before accepting the edit.
-        let (events, tasks) = self.read_all(&pending)?;
-        if change.path == self.root.join("config.yaml")
-            && let Some(text) = &change.after
-        {
-            Config::parse(text)?;
+    fn commit_with_validation(&mut self, changes: &[Change], allow_invalid: bool) -> Result<()> {
+        self.check_pending()?;
+        let mut pending = self.pending.clone();
+        for change in changes {
+            pending = self.overlay_on(pending, change)?;
+        }
+        // Ordinary edits must validate. Undo/redo can revisit a previously accepted
+        // invalid editor draft, keeping the last valid view until it is fixed.
+        let loaded = match self.read_all(&pending) {
+            Ok(records) => Some(records),
+            Err(_) if allow_invalid => None,
+            Err(error) => return Err(error),
+        };
+        for change in changes {
+            if change.path == self.root.join("config.yaml")
+                && let Some(text) = &change.after
+            {
+                Config::parse(text)?;
+            }
         }
         self.pending = pending;
-        self.events = events;
-        self.tasks = tasks;
+        if let Some((events, tasks)) = loaded {
+            self.events = events;
+            self.tasks = tasks;
+        }
         self.changed();
         Ok(())
     }
@@ -613,16 +693,23 @@ impl Store {
 
     fn overlay(&self, change: &Change) -> Result<BTreeMap<PathBuf, Change>> {
         self.check_pending()?;
-        let current = match self.pending.get(&change.path) {
+        self.overlay_on(self.pending.clone(), change)
+    }
+
+    fn overlay_on(
+        &self,
+        mut pending: BTreeMap<PathBuf, Change>,
+        change: &Change,
+    ) -> Result<BTreeMap<PathBuf, Change>> {
+        let current = match pending.get(&change.path) {
             Some(pending) => pending.after.clone(),
             None => read_optional(&change.path)?,
         };
         ensure!(
             current == change.before,
-            "{} changed outside Callen; press r to reload before editing. Undo will not overwrite external changes.",
+            "{} changed outside Callen; press r to reload before editing. Undo/redo will not overwrite external changes.",
             change.path.display()
         );
-        let mut pending = self.pending.clone();
         let before = pending
             .get(&change.path)
             .map(|c| c.before.clone())
